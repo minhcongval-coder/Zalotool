@@ -1,0 +1,7 @@
+{
+  "version": "1.0.0",
+  "released_at": "2026-12-17",
+  "github_repo": "minhcongval-coder/zalotool",
+  "branch": "main",
+  "changelog": "Phiên bản chuẩn v1.0.0: Gửi tin + ảnh 1 lần, lưu tên Zalo - SĐT - Mã căn, gắn Phân loại, kết bạn khi gửi thành công, lặp theo giờ Zalo, chạy ngầm cố định 1 Desktop, tự xóa hội thoại chặn người lạ và cập nhật tự động qua GitHub."
+}

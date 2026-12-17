@@ -1,0 +1,881 @@
+"""Vietnamese phone number, customer name, and spreadsheet/text parser."""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import subprocess
+import tempfile
+import unicodedata
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Iterable, List, Optional, Tuple
+
+import openpyxl
+
+# Official Vietnamese 10-digit mobile prefixes (post-2018 11->10 digit migration)
+VN_CARRIER_PREFIXES = {
+    # Viettel
+    "032": "Viettel", "033": "Viettel", "034": "Viettel", "035": "Viettel",
+    "036": "Viettel", "037": "Viettel", "038": "Viettel", "039": "Viettel",
+    "086": "Viettel", "096": "Viettel", "097": "Viettel", "098": "Viettel",
+    # MobiFone
+    "070": "MobiFone", "076": "MobiFone", "077": "MobiFone", "078": "MobiFone",
+    "079": "MobiFone", "089": "MobiFone", "090": "MobiFone", "093": "MobiFone",
+    # VinaPhone
+    "081": "VinaPhone", "082": "VinaPhone", "083": "VinaPhone", "084": "VinaPhone",
+    "085": "VinaPhone", "088": "VinaPhone", "091": "VinaPhone", "094": "VinaPhone",
+    # Vietnamobile
+    "052": "Vietnamobile", "056": "Vietnamobile", "058": "Vietnamobile", "092": "Vietnamobile",
+    # Gmobile / Virtual / Wintel / iTelecom / Reddi / Local
+    "055": "Wintel", "059": "Gmobile", "087": "iTelecom", "099": "Gmobile",
+}
+
+# Legacy 11-digit VN mobile prefix -> modern 10-digit prefix
+LEGACY_11_TO_10 = {
+    # Viettel
+    "0162": "032", "0163": "033", "0164": "034", "0165": "035",
+    "0166": "036", "0167": "037", "0168": "038", "0169": "039",
+    # MobiFone
+    "0120": "070", "0121": "079", "0122": "077", "0126": "076", "0128": "078",
+    # VinaPhone
+    "0123": "083", "0124": "084", "0125": "085", "0127": "081", "0129": "082",
+    # Vietnamobile
+    "0186": "056", "0188": "058",
+    # Gmobile
+    "0199": "059",
+}
+
+SALUTATION_MAP = {
+    "anh": "Anh",
+    "a": "Anh",
+    "a.": "Anh",
+    "chị": "Chị",
+    "chi": "Chị",
+    "c": "Chị",
+    "c.": "Chị",
+    "em": "Em",
+    "e": "Em",
+    "cô": "Cô",
+    "co": "Cô",
+    "chú": "Chú",
+    "chu": "Chú",
+    "bác": "Bác",
+    "bac": "Bác",
+    "bạn": "Bạn",
+    "ban": "Bạn",
+    "ông": "Ông",
+    "ong": "Ông",
+    "bà": "Bà",
+    "ba": "Bà",
+    "mr": "Anh",
+    "mr.": "Anh",
+    "ms": "Chị",
+    "ms.": "Chị",
+    "mrs": "Chị",
+    "mrs.": "Chị",
+}
+
+PHONE_HEADER_KEYWORDS = (
+    "sdt", "sđt", "so dien thoai", "số điện thoại", "dien thoai", "điện thoại",
+    "phone", "mobile", "tel", "zalo", "hotline", "so dt", "số đt", "contact",
+)
+NAME_HEADER_KEYWORDS = (
+    "ho ten", "họ tên", "ho va ten", "họ và tên", "ten khach", "tên khách",
+    "khach hang", "khách hàng", "ten", "tên", "name", "fullname", "full name",
+    "customer", "nguoi nhan", "người nhận",
+)
+NOTE_HEADER_KEYWORDS = ("ghi chu", "ghi chú", "note", "mo ta", "mô tả", "nhom", "nhóm", "san pham", "sản phẩm")
+SALUTATION_HEADER_KEYWORDS = ("danh xung", "danh xưng", "gioi tinh", "giới tính", "gender", "xung ho", "xưng hô")
+UNIT_CODE_HEADER_EXACT = (
+    "can", "căn", "unit", "apt", "ma", "mã", "sp", "lo", "lô", "can/lo", "căn/lô", "ma can/lo", "mã căn/lô",
+)
+UNIT_CODE_HEADER_KEYWORDS = (
+    "ma can", "mã căn", "ma can ho", "mã căn hộ",
+    "ma san pham", "mã sản phẩm", "ma sp", "mã sp", "masp", "macan",
+    "so can", "số căn", "so can ho", "số căn hộ", "can ho", "căn hộ",
+    "ma lo", "mã lô", "so lo", "số lô", "ma nen", "mã nền",
+    "ma nha", "mã nhà", "ma biet thu", "mã biệt thự", "ma bds", "mã bđs",
+    "ky hieu can", "ký hiệu căn", "ma so can", "mã số căn",
+    "unit code", "unit_code", "unit no", "product code", "product_code", "apartment",
+)
+
+VN_PHONE_INLINE_RE = re.compile(
+    r"(?<!\d)(?:\+?84|0084|0)?[\s.\-()]*([1-9](?:[\s.\-()]*\d){7,10})(?!\d)"
+)
+UNIT_CODE_VALUE_RE = re.compile(
+    r"^(?=[A-Za-z0-9.\-_/ ]{2,24}$)(?=.*\d)(?:[A-Za-z]{1,6}[0-9A-Za-z.\-_/]{1,20}|[0-9]{1,3}[A-Za-z][0-9A-Za-z.\-_/]{0,18}|[0-9]{1,3}[.\-/][0-9A-Za-z]{1,6}(?:[.\-/][0-9A-Za-z]{1,6})?)$"
+)
+DATE_LIKE_RE = re.compile(r"^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})$")
+
+
+@dataclass
+class ParsedPhone:
+    raw: str
+    normalized: str
+    is_valid: bool
+    carrier: str = ""
+    note: str = ""
+
+
+@dataclass
+class CustomerRecord:
+    raw_name: str
+    raw_phone: str
+    phone: str
+    full_name: str
+    first_name: str
+    salutation: str = "Anh/Chị"
+    carrier: str = ""
+    unit_code: str = ""
+    note: str = ""
+    is_valid: bool = True
+    parse_note: str = ""
+    extra: dict = field(default_factory=dict)
+
+    def format_alias(self, template: str = "{ho_ten} - {sdt}", max_len: int = 40) -> str:
+        """Format contact alias in exact token order (e.g. 'Tên Zalo - SĐT - Mã căn') within Zalo's length cap."""
+        base_name = self.full_name.strip() if self.full_name.strip() else "Khách hàng"
+        return render_alias_template(
+            template=template,
+            name_full=base_name,
+            name_first=self.first_name or base_name,
+            salutation=self.salutation or "Anh/Chị",
+            phone=self.phone,
+            unit_code=self.unit_code,
+            note=self.note,
+            max_len=max_len,
+        )
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "CustomerRecord":
+        valid = {k: v for k, v in (data or {}).items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
+
+
+def _clean_text(val: object) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if val.is_integer():
+            return str(int(val))
+        return f"{val:.0f}" if val > 1e6 else str(val)
+    s = unicodedata.normalize("NFC", str(val))
+    # Strip zero-width & invisible chars
+    s = re.sub(r"[\u200b-\u200f\ufeff\xa0]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def clean_alias_separators(text: str) -> str:
+    """Collapse dangling separators/empty brackets when optional tokens like {ma_can} are empty,
+    while preserving internal hyphens/dots/slashes inside unit codes (e.g. A1-102.5, B1/08-04)."""
+    s = re.sub(r"\(\s*\)|\[\s*\]", "", text or "")
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r"(?:^|\s)([-–—|•/])\s+[-–—|•/](?:\s|$)", r" \1 ", s)
+    s = re.sub(r"^\s*[-–—|•,/]+\s*", "", s)
+    s = re.sub(r"\s*[-–—|•,/]+\s*$", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def render_alias_template(
+    template: str,
+    name_full: str,
+    name_first: str = "",
+    salutation: str = "Anh/Chị",
+    phone: str = "",
+    unit_code: str = "",
+    note: str = "",
+    max_len: int = 40,
+) -> str:
+    """Render contact alias in exact token order, preserving 100% of SĐT and Mã căn when trimming long names."""
+    tpl = (template or "{ten_zalo} - {sdt}").strip() or "{ten_zalo} - {sdt}"
+    full_val = (name_full or "").strip() or "Khách hàng"
+    first_val = (name_first or "").strip() or (full_val.split()[-1] if full_val.split() else full_val)
+    phone_val = (phone or "").strip()
+    unit_val = _clean_unit_code(unit_code)
+    sal_val = (salutation or "").strip() or "Anh/Chị"
+    note_val = (note or "").strip()
+
+    def _apply(n_full: str, n_first: str) -> str:
+        raw = (
+            tpl.replace("{ten_zalo}", n_full)
+            .replace("{ho_ten}", n_full)
+            .replace("{ten}", n_first)
+            .replace("{danh_xung}", sal_val)
+            .replace("{sdt}", phone_val)
+            .replace("{ma_can}", unit_val)
+            .replace("{ghi_chu}", note_val)
+        )
+        return clean_alias_separators(raw)
+
+    rendered = _apply(full_val, first_val)
+    if max_len <= 0 or len(rendered) <= max_len:
+        return rendered
+
+    # Preserve exact token order + full SĐT + full Mã căn; trim ONLY the long name to fit max_len!
+    has_name_tok = any(tok in tpl for tok in ("{ten_zalo}", "{ho_ten}", "{ten}"))
+    if has_name_tok:
+        probe = _apply("X", "X")
+        overhead = len(probe) - 1
+        budget = max_len - overhead
+        if budget >= 2:
+            short_full = full_val[:budget].rstrip(" -.,")
+            short_first = first_val[:budget].rstrip(" -.,")
+            candidate = _apply(short_full, short_first)
+            while len(candidate) > max_len and budget > 1:
+                budget -= 1
+                short_full = full_val[:budget].rstrip(" -.,")
+                short_first = first_val[:budget].rstrip(" -.,")
+                candidate = _apply(short_full, short_first)
+            if len(candidate) <= max_len:
+                return candidate
+
+    return clean_alias_separators(rendered[:max_len])
+
+
+def _clean_unit_code(val: object) -> str:
+    """Clean unit/product code ('Mã căn') while preserving EXACT original case, symbols, and leading zeros."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if val.is_integer():
+            return str(int(val))
+        return str(val)
+    s = unicodedata.normalize("NFC", str(val))
+    s = re.sub(r"[\u200b-\u200f\ufeff\xa0]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _looks_like_unit_code(val: str) -> bool:
+    """Heuristic for headerless/ambiguous real-estate unit codes (e.g. S1.02-12A05, B1-05.08, NP-12, SH05)."""
+    s = _clean_unit_code(val)
+    if not s or len(s) < 2 or len(s) > 24:
+        return False
+    if DATE_LIKE_RE.match(s):
+        return False
+    if normalize_vn_phone(s).is_valid:
+        return False
+    # Reject values with >= 3 space-separated words (likely address or description)
+    if len(s.split()) > 2:
+        return False
+    compact = s.replace(" ", "")
+    return bool(UNIT_CODE_VALUE_RE.match(compact))
+
+
+def _strip_accents_lower(text: str) -> str:
+    s = text.lower().replace("đ", "d")
+    s = unicodedata.normalize("NFD", s)
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+
+
+def normalize_vn_phone(raw_value: object, convert_legacy_11: bool = True) -> ParsedPhone:
+    """Normalize any Vietnamese phone format into 0xxxxxxxxx standard."""
+    raw = _clean_text(raw_value)
+    if not raw:
+        return ParsedPhone(raw=raw, normalized="", is_valid=False, note="Trống SĐT")
+
+    # Keep only digits and leading +
+    digits = re.sub(r"\D", "", raw)
+    if not digits:
+        return ParsedPhone(raw=raw, normalized="", is_valid=False, note="Không chứa chữ số")
+
+    # Convert country code prefixes: 00840..., 0084..., 840..., 84...
+    if digits.startswith("00840") and len(digits) >= 13:
+        digits = "0" + digits[5:]
+    elif digits.startswith("0084") and len(digits) >= 12:
+        digits = "0" + digits[4:]
+    elif digits.startswith("840") and len(digits) in (11, 12, 13):
+        digits = "0" + digits[3:]
+    elif digits.startswith("84") and len(digits) in (10, 11, 12):
+        digits = "0" + digits[2:]
+    elif not digits.startswith("0"):
+        # Excel often strips leading zero: 912345678 (9 digits) or 2438123456 (10 digits landline)
+        if len(digits) in (9, 10):
+            digits = "0" + digits
+
+    notes: List[str] = []
+    if convert_legacy_11 and len(digits) == 11 and digits[:4] in LEGACY_11_TO_10:
+        old_prefix = digits[:4]
+        digits = LEGACY_11_TO_10[old_prefix] + digits[4:]
+        notes.append(f"Chuyển đầu số 11->10 ({old_prefix})")
+
+    # Validate 10-digit mobile
+    if len(digits) == 10 and digits[:3] in VN_CARRIER_PREFIXES:
+        carrier = VN_CARRIER_PREFIXES[digits[:3]]
+        return ParsedPhone(
+            raw=raw,
+            normalized=digits,
+            is_valid=True,
+            carrier=carrier,
+            note="; ".join(notes),
+        )
+
+    # Validate 11-digit VN landline (02x...)
+    if len(digits) == 11 and digits.startswith("02"):
+        return ParsedPhone(
+            raw=raw,
+            normalized=digits,
+            is_valid=True,
+            carrier="Cố định VN",
+            note="; ".join(notes),
+        )
+
+    # Reject obviously wrong lengths
+    return ParsedPhone(
+        raw=raw,
+        normalized=digits,
+        is_valid=False,
+        carrier="",
+        note=f"SĐT chưa đúng chuẩn VN ({len(digits)} số)",
+    )
+
+
+def extract_vn_phones(raw_value: object, convert_legacy_11: bool = True) -> List[ParsedPhone]:
+    """Extract one or more valid VN phone numbers from a cell (e.g. '0912345678, 0987654321')."""
+    raw = _clean_text(raw_value)
+    if not raw:
+        return []
+
+    single = normalize_vn_phone(raw, convert_legacy_11=convert_legacy_11)
+    if single.is_valid:
+        return [single]
+
+    found: List[ParsedPhone] = []
+    seen = set()
+
+    # Split multi-number cells delimited by comma, semicolon, slash, pipe, newline, or spaced dash
+    chunks = re.split(r"[,;/|\n]+|\s+[-–—]\s+", raw)
+    if len(chunks) > 1:
+        for ch in chunks:
+            p = normalize_vn_phone(ch, convert_legacy_11=convert_legacy_11)
+            if p.is_valid and p.normalized not in seen:
+                seen.add(p.normalized)
+                found.append(p)
+        if found:
+            return found
+
+    # Regex fallback for inline embedded phone numbers
+    for m in VN_PHONE_INLINE_RE.finditer(raw):
+        p = normalize_vn_phone(m.group(0), convert_legacy_11=convert_legacy_11)
+        if p.is_valid and p.normalized not in seen:
+            seen.add(p.normalized)
+            found.append(p)
+    return found
+
+
+def parse_vn_name(raw_name: object, explicit_salutation: str = "", default_salutation: str = "Anh/Chị") -> Tuple[str, str, str]:
+    """Return (full_name, first_name, salutation) formatted cleanly in Vietnamese."""
+    s = _clean_text(raw_name)
+    # Remove leftover phone numbers or trailing delimiters if dirty
+    s = re.sub(r"^[\s\-|,.;:/]+|[\s\-|,.;:/]+$", "", s)
+
+    salutation = ""
+    if explicit_salutation:
+        exp_clean = _clean_text(explicit_salutation)
+        exp_low = exp_clean.lower()
+        if exp_low in ("nam", "male", "m"):
+            salutation = "Anh"
+        elif exp_low in ("nữ", "nu", "female", "f"):
+            salutation = "Chị"
+        elif exp_low in SALUTATION_MAP:
+            salutation = SALUTATION_MAP[exp_low]
+        elif exp_clean:
+            salutation = exp_clean
+
+    if not s:
+        return "", "", salutation or default_salutation
+
+    tokens = [t for t in re.split(r"\s+", s) if t]
+    # Detect leading salutation in name like "Anh Nguyễn Văn A" or "Chị Lan"
+    if tokens:
+        first_tok_low = tokens[0].lower()
+        if first_tok_low in SALUTATION_MAP and len(tokens) >= 2:
+            if not salutation:
+                salutation = SALUTATION_MAP[first_tok_low]
+            # Keep salutation only if single name remains (e.g. "Anh Minh")? No, store clean full_name without duplicate salutation if >=2 remaining, or keep full_name clean
+            remaining = tokens[1:]
+            if len(remaining) == 1:
+                # e.g. "Chị Hoa" -> full_name="Chị Hoa", first_name="Hoa"
+                clean_tokens = [SALUTATION_MAP[first_tok_low]] + remaining
+            else:
+                clean_tokens = remaining
+        else:
+            clean_tokens = tokens
+    else:
+        clean_tokens = []
+
+    titled_tokens: List[str] = []
+    for tok in clean_tokens:
+        # Preserve uppercase short codes like VIP, Cty? Normal Vietnamese title case per word
+        if len(tok) > 1 and tok.isupper() and not any(ch in "ĂÂĐÊÔƠƯÁÀẢÃẠẮẰẲẴẶẤẦẨẪẬÉÈẺẼẸẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌỐỒỔỖỘỚỜỞỠỢÚÙỦŨỤỨỪỬỮỰÝỲỶỸỴ" for ch in tok):
+            # Likely ALL CAPS VN name without accents or with accents; convert to title case for readability
+            titled_tokens.append(tok[0].upper() + tok[1:].lower())
+        else:
+            titled_tokens.append(tok[0].upper() + tok[1:].lower() if len(tok) > 1 else tok.upper())
+
+    full_name = " ".join(titled_tokens).strip()
+    # Given name in Vietnamese is the last word
+    first_name = titled_tokens[-1] if titled_tokens else ""
+    return full_name, first_name, salutation or default_salutation
+
+
+def build_customer_record(
+    raw_name: object,
+    raw_phone: object,
+    note: object = "",
+    salutation_raw: object = "",
+    default_salutation: str = "Anh/Chị",
+    convert_legacy_11: bool = True,
+    unit_code: object = "",
+) -> CustomerRecord:
+    parsed_phone = normalize_vn_phone(raw_phone, convert_legacy_11=convert_legacy_11)
+    full_name, first_name, salutation = parse_vn_name(
+        raw_name,
+        explicit_salutation=_clean_text(salutation_raw),
+        default_salutation=default_salutation,
+    )
+    return CustomerRecord(
+        raw_name=_clean_text(raw_name),
+        raw_phone=_clean_text(raw_phone),
+        phone=parsed_phone.normalized,
+        full_name=full_name,
+        first_name=first_name,
+        salutation=salutation,
+        carrier=parsed_phone.carrier,
+        unit_code=_clean_unit_code(unit_code),
+        note=_clean_text(note),
+        is_valid=parsed_phone.is_valid,
+        parse_note=parsed_phone.note,
+    )
+
+
+def _match_header_index(
+    headers: List[str],
+    keywords: Tuple[str, ...],
+    exact_only: Tuple[str, ...] = (),
+    exclude: Tuple[Optional[int], ...] = (),
+) -> Optional[int]:
+    excluded = {i for i in exclude if i is not None}
+    norm_headers = [_strip_accents_lower(_clean_text(h)) for h in headers]
+    exact_set = {_strip_accents_lower(k) for k in keywords} | {_strip_accents_lower(k) for k in exact_only}
+    sub_list = [_strip_accents_lower(k) for k in keywords]
+    # Exact match first
+    for idx, h in enumerate(norm_headers):
+        if idx in excluded or not h:
+            continue
+        if h in exact_set:
+            return idx
+    # Substring match (never uses short exact_only tokens like 'can' to prevent matching 'can tu van'!)
+    for idx, h in enumerate(norm_headers):
+        if idx in excluded or not h:
+            continue
+        if any(kw in h for kw in sub_list):
+            return idx
+    return None
+
+
+def _detect_columns_by_content(rows: List[List[object]]) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+    """Infer phone_col, name_col, unit_col, note_col from sample rows when headers are missing."""
+    if not rows:
+        return None, None, None, None
+    max_cols = max(len(r) for r in rows)
+    sample = rows[:30]
+    phone_scores = [0] * max_cols
+    name_scores = [0] * max_cols
+    unit_scores = [0] * max_cols
+    text_scores = [0] * max_cols
+
+    for r in sample:
+        for col_idx in range(min(len(r), max_cols)):
+            val = _clean_text(r[col_idx])
+            if not val:
+                continue
+            p = normalize_vn_phone(val)
+            if p.is_valid:
+                phone_scores[col_idx] += 1
+            elif _looks_like_unit_code(val):
+                unit_scores[col_idx] += 1
+                text_scores[col_idx] += 1
+            elif re.search(r"[a-zA-ZÀ-ỹ]", val) and not val.isdigit():
+                name_scores[col_idx] += 1
+                text_scores[col_idx] += 1
+
+    phone_col = max(range(max_cols), key=lambda i: phone_scores[i]) if any(phone_scores) else None
+    name_candidates = [i for i in range(max_cols) if i != phone_col and name_scores[i] > 0]
+    if not name_candidates:
+        name_candidates = [i for i in range(max_cols) if i != phone_col and text_scores[i] > 0]
+    name_col = max(name_candidates, key=lambda i: (name_scores[i], text_scores[i])) if name_candidates else None
+
+    unit_candidates = [i for i in range(max_cols) if i not in (phone_col, name_col) and unit_scores[i] > 0]
+    unit_col = max(unit_candidates, key=lambda i: unit_scores[i]) if unit_candidates else None
+
+    note_candidates = [i for i in range(max_cols) if i not in (phone_col, name_col, unit_col) and text_scores[i] > 0]
+    note_col = note_candidates[0] if note_candidates else None
+    return phone_col, name_col, unit_col, note_col
+
+
+def _is_column_unit_codes(rows: List[List[object]], col_idx: int) -> bool:
+    """Check whether a 'Sản phẩm' column actually stores concise unit codes (e.g. S1.02-1205)."""
+    non_empty = 0
+    matched = 0
+    for r in rows[:30]:
+        if col_idx >= len(r):
+            continue
+        val = _clean_unit_code(r[col_idx])
+        if not val:
+            continue
+        non_empty += 1
+        if _looks_like_unit_code(val):
+            matched += 1
+    return non_empty > 0 and (matched / non_empty) >= 0.5
+
+
+def parse_rows(
+    rows: List[List[object]],
+    default_salutation: str = "Anh/Chị",
+    deduplicate: bool = True,
+) -> Tuple[List[CustomerRecord], int]:
+    """Parse 2D tabular rows into CustomerRecords. Returns (records, skipped_duplicates)."""
+    cleaned_rows = [list(r) for r in rows if any(_clean_text(c) for c in r)]
+    if not cleaned_rows:
+        return [], 0
+
+    header_row_idx: Optional[int] = None
+    phone_col: Optional[int] = None
+    unit_col: Optional[int] = None
+    name_col: Optional[int] = None
+    sal_col: Optional[int] = None
+    note_col: Optional[int] = None
+
+    # Scan up to first 5 rows so spreadsheets with a top title banner still locate the real header row cleanly
+    for idx in range(min(5, len(cleaned_rows))):
+        cand_row = [_clean_text(c) for c in cleaned_rows[idx]]
+        # If this row already contains a valid VN phone number, it's data (never a header)
+        if any(normalize_vn_phone(c).is_valid for c in cand_row):
+            break
+        p_col = _match_header_index(cand_row, PHONE_HEADER_KEYWORDS)
+        u_col = _match_header_index(
+            cand_row,
+            UNIT_CODE_HEADER_KEYWORDS,
+            exact_only=UNIT_CODE_HEADER_EXACT,
+            exclude=(p_col,),
+        )
+        n_col = _match_header_index(cand_row, NAME_HEADER_KEYWORDS, exclude=(p_col, u_col))
+        s_col = _match_header_index(cand_row, SALUTATION_HEADER_KEYWORDS, exclude=(p_col, u_col, n_col))
+        nt_col = _match_header_index(cand_row, NOTE_HEADER_KEYWORDS, exclude=(p_col, u_col, n_col, s_col))
+
+        if p_col is not None or n_col is not None or u_col is not None:
+            # For rows below row 0, require at least 2 matched columns (or phone_col) so banner text isn't misread
+            matched_cnt = sum(x is not None for x in (p_col, u_col, n_col, s_col, nt_col))
+            if idx == 0 or p_col is not None or matched_cnt >= 2:
+                header_row_idx = idx
+                phone_col, unit_col, name_col, sal_col, note_col = p_col, u_col, n_col, s_col, nt_col
+                break
+
+    has_header = header_row_idx is not None
+    data_rows = cleaned_rows[header_row_idx + 1 :] if has_header else cleaned_rows
+
+    # If a spreadsheet named the unit-code column 'Sản phẩm' with no explicit 'Mã căn' column, detect unit codes cleanly
+    if has_header and unit_col is None and note_col is not None:
+        hdr_norm = _strip_accents_lower(_clean_text(cleaned_rows[header_row_idx][note_col]))
+        if "san pham" in hdr_norm and _is_column_unit_codes(data_rows, note_col):
+            unit_col = note_col
+            note_col = _match_header_index(
+                [_clean_text(c) for c in cleaned_rows[header_row_idx]],
+                NOTE_HEADER_KEYWORDS,
+                exclude=(phone_col, unit_col, name_col, sal_col),
+            )
+
+    if phone_col is None:
+        inferred_phone, inferred_name, inferred_unit, inferred_note = _detect_columns_by_content(data_rows)
+        phone_col = inferred_phone
+        if name_col is None:
+            name_col = inferred_name
+        if unit_col is None and not has_header:
+            unit_col = inferred_unit
+        if note_col is None:
+            note_col = inferred_note
+
+    records: List[CustomerRecord] = []
+    seen_phones = set()
+    dup_count = 0
+
+    for row in data_rows:
+        # Single-column mixed text fallback (e.g. "Nguyễn Văn A - 0912345678")
+        if phone_col is None or (len(row) == 1):
+            line = " ".join(_clean_text(c) for c in row if _clean_text(c))
+            parsed_line = parse_free_text_line(line, default_salutation=default_salutation)
+            for rec in parsed_line:
+                if deduplicate and rec.is_valid and rec.phone in seen_phones:
+                    dup_count += 1
+                    continue
+                if rec.is_valid:
+                    seen_phones.add(rec.phone)
+                records.append(rec)
+            continue
+
+        raw_phone = row[phone_col] if phone_col < len(row) else ""
+        raw_name = row[name_col] if (name_col is not None and name_col < len(row)) else ""
+        raw_unit = row[unit_col] if (unit_col is not None and unit_col < len(row)) else ""
+        raw_note = row[note_col] if (note_col is not None and note_col < len(row)) else ""
+        raw_sal = row[sal_col] if (sal_col is not None and sal_col < len(row)) else ""
+
+        # Rescue phone numbers accidentally typed into the Name column when Phone column is blank
+        if not _clean_text(raw_phone) and _clean_text(raw_name) and normalize_vn_phone(raw_name).is_valid:
+            raw_phone, raw_name = raw_name, ""
+
+        # Extract 1 or multiple valid VN phones from the phone cell without leaking extra phones into name
+        row_records: List[CustomerRecord] = []
+        single_phone = normalize_vn_phone(raw_phone)
+        if single_phone.is_valid:
+            row_records.append(
+                build_customer_record(raw_name, raw_phone, raw_note, raw_sal, default_salutation, unit_code=raw_unit)
+            )
+        elif _clean_text(raw_phone):
+            multi_phones = extract_vn_phones(raw_phone)
+            if multi_phones:
+                # If raw_name is empty, also check if raw_phone itself contained a customer name (e.g. "Anh An - 0912345678")
+                fallback_name = _clean_text(raw_name)
+                if not fallback_name and len(multi_phones) == 1:
+                    mixed = parse_free_text_line(_clean_text(raw_phone), default_salutation=default_salutation)
+                    if mixed and mixed[0].is_valid and mixed[0].full_name and not normalize_vn_phone(mixed[0].full_name).is_valid:
+                        fallback_name = mixed[0].raw_name
+                for mp in multi_phones:
+                    row_records.append(
+                        build_customer_record(
+                            fallback_name,
+                            mp.raw or mp.normalized,
+                            raw_note,
+                            raw_sal,
+                            default_salutation,
+                            unit_code=raw_unit,
+                        )
+                    )
+            else:
+                row_records.append(
+                    build_customer_record(raw_name, raw_phone, raw_note, raw_sal, default_salutation, unit_code=raw_unit)
+                )
+        else:
+            row_records.append(
+                build_customer_record(raw_name, raw_phone, raw_note, raw_sal, default_salutation, unit_code=raw_unit)
+            )
+
+        for rec in row_records:
+            if not rec.raw_phone and not rec.raw_name:
+                continue
+            if deduplicate and rec.is_valid and rec.phone in seen_phones:
+                dup_count += 1
+                continue
+            if rec.is_valid:
+                seen_phones.add(rec.phone)
+            records.append(rec)
+
+    return records, dup_count
+
+
+def parse_free_text_line(line: str, default_salutation: str = "Anh/Chị") -> List[CustomerRecord]:
+    """Parse a single line like 'Nguyễn Văn An - 0912.345.678' or '0912345678 Chị Lan'."""
+    text = _clean_text(line)
+    if not text:
+        return []
+
+    # First check structured delimited text (tab, pipe, semicolon, comma)
+    for sep in ("\t", "|", ";", ","):
+        if sep in text:
+            parts = [p.strip() for p in text.split(sep) if p.strip()]
+            phone_parts: List[str] = []
+            other_parts: List[str] = []
+            for p in parts:
+                if normalize_vn_phone(p).is_valid:
+                    phone_parts.append(p)
+                else:
+                    other_parts.append(p)
+            if phone_parts:
+                unit_part = ""
+                remaining_parts: List[str] = []
+                for op in other_parts:
+                    if not unit_part and _looks_like_unit_code(op):
+                        unit_part = op
+                    else:
+                        remaining_parts.append(op)
+                name_part = remaining_parts[0] if remaining_parts else ""
+                note_part = " | ".join(remaining_parts[1:]) if len(remaining_parts) > 1 else ""
+                return [
+                    build_customer_record(
+                        name_part,
+                        ph,
+                        note_part,
+                        default_salutation=default_salutation,
+                        unit_code=unit_part,
+                    )
+                    for ph in phone_parts
+                ]
+
+    # Regex search for embedded VN phone number(s) in freeform text
+    matches = [m for m in VN_PHONE_INLINE_RE.finditer(text) if normalize_vn_phone(m.group(0)).is_valid]
+    if matches:
+        first_m = matches[0]
+        last_m = matches[-1]
+        left = text[:first_m.start()].strip(" -|,.;:/()")
+        right = text[last_m.end():].strip(" -|,.;:/()")
+        if left and right:
+            raw_name, raw_note = left, right
+        else:
+            raw_name, raw_note = (left or right), ""
+        return [
+            build_customer_record(raw_name, m.group(0).strip(), raw_note, default_salutation=default_salutation)
+            for m in matches
+        ]
+
+    # Fallback: treat whole line as phone attempt
+    return [build_customer_record("", text, "", default_salutation=default_salutation)]
+
+
+def parse_pasted_text(
+    text: str,
+    default_salutation: str = "Anh/Chị",
+    deduplicate: bool = True,
+) -> Tuple[List[CustomerRecord], int]:
+    """Parse multi-line pasted customer data (supports tabular or freeform lines)."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return [], 0
+
+    # If majority of lines are tab or comma/semicolon separated with >=2 cols, parse as table
+    for sep in ("\t", ";", "|", ","):
+        if sum(1 for ln in lines[:10] if sep in ln) >= max(2, len(lines[:10]) // 2 + 1):
+            reader = csv.reader(io.StringIO("\n".join(lines)), delimiter=sep)
+            rows = [r for r in reader]
+            return parse_rows(rows, default_salutation=default_salutation, deduplicate=deduplicate)
+
+    records: List[CustomerRecord] = []
+    seen = set()
+    dup = 0
+    for ln in lines:
+        for rec in parse_free_text_line(ln, default_salutation=default_salutation):
+            if deduplicate and rec.is_valid and rec.phone in seen:
+                dup += 1
+                continue
+            if rec.is_valid:
+                seen.add(rec.phone)
+            records.append(rec)
+    return records, dup
+
+
+def _load_legacy_xls_rows(path: Path) -> List[List[object]]:
+    """Read legacy .xls files via xlrd (if installed), HTML/TSV detection, or Excel COM conversion."""
+    # 1. Try xlrd if installed
+    try:
+        import xlrd  # type: ignore
+
+        wb = xlrd.open_workbook(str(path))
+        ws = wb.sheet_by_index(0)
+        return [[ws.cell_value(r, c) for c in range(ws.ncols)] for r in range(ws.nrows)]
+    except ImportError:
+        pass
+
+    # 2. Check if .xls is actually an HTML/TSV text export
+    head = path.read_bytes()[:512]
+    if not head.startswith(b"\xd0\xcf\x11\xe0"):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "\t" in text:
+            return [r for r in csv.reader(io.StringIO(text), delimiter="\t")]
+
+    # 3. Try converting via installed Microsoft Excel COM on Windows
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_xlsx = Path(tmp) / "converted.xlsx"
+        ps_script = (
+            "$excel = New-Object -ComObject Excel.Application; "
+            "$excel.Visible = $false; $excel.DisplayAlerts = $false; "
+            "try { "
+            f"$wb = $excel.Workbooks.Open('{str(path).replace(chr(39), chr(39)*2)}', 0, $true); "
+            f"$wb.SaveAs('{str(tmp_xlsx).replace(chr(39), chr(39)*2)}', 51); "
+            "$wb.Close($false); "
+            "} finally { $excel.Quit() }"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=35,
+            )
+            if proc.returncode == 0 and tmp_xlsx.exists():
+                wb = openpyxl.load_workbook(tmp_xlsx, read_only=True, data_only=True)
+                try:
+                    ws = wb.active
+                    return [list(row) for row in ws.iter_rows(values_only=True)]
+                finally:
+                    wb.close()
+        except Exception:
+            pass
+
+    raise ValueError(
+        "File .xls đời cũ (Excel 97-2003) chưa đọc trực tiếp được (thiếu thư viện xlrd hoặc Excel). "
+        "Hãy mở file bằng Excel rồi chọn 'Save As -> .xlsx' hoặc cài thêm 'pip install xlrd'."
+    )
+
+
+def load_customer_file(
+    file_path: str | Path,
+    default_salutation: str = "Anh/Chị",
+    deduplicate: bool = True,
+) -> Tuple[List[CustomerRecord], int]:
+    """Load customer data from .xlsx, .xlsm, .xls, .csv, or .txt."""
+    path = Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Không tìm thấy file: {path}")
+
+    ext = path.suffix.lower()
+    if ext == ".xls":
+        rows = _load_legacy_xls_rows(path)
+        return parse_rows(rows, default_salutation=default_salutation, deduplicate=deduplicate)
+
+    if ext in (".xlsx", ".xlsm"):
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            rows = [list(row) for row in ws.iter_rows(values_only=True)]
+        finally:
+            wb.close()
+        return parse_rows(rows, default_salutation=default_salutation, deduplicate=deduplicate)
+
+    if ext in (".csv", ".tsv", ".txt"):
+        raw_bytes = path.read_bytes()
+        content = None
+        for enc in ("utf-8-sig", "utf-8", "cp1258", "latin-1"):
+            try:
+                content = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if content is None:
+            content = raw_bytes.decode("utf-8", errors="replace")
+
+        if ext == ".txt":
+            return parse_pasted_text(content, default_salutation=default_salutation, deduplicate=deduplicate)
+
+        # CSV / TSV
+        sample = "\n".join(content.splitlines()[:10])
+        delimiter = "\t" if ext == ".tsv" else ","
+        if ext == ".csv":
+            for cand in (";", "\t", "|", ","):
+                if sample.count(cand) > sample.count(delimiter):
+                    delimiter = cand
+        reader = csv.reader(io.StringIO(content), delimiter=delimiter)
+        rows = [r for r in reader]
+        return parse_rows(rows, default_salutation=default_salutation, deduplicate=deduplicate)
+
+    raise ValueError(f"Định dạng file chưa hỗ trợ: {ext} (Hãy dùng .xlsx, .csv hoặc .txt)")

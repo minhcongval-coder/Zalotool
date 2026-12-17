@@ -1,0 +1,51 @@
+======================================================================
+            HƯỚNG DẪN CÀI ĐẶT & SỬ DỤNG - TOOL ZALO CÁ NHÂN
+                         (HỖ TRỢ CẬP NHẬT QUA GITHUB)
+======================================================================
+
+1. YÊU CẦU HỆ THỐNG:
+   - Máy tính Windows 10 hoặc Windows 11 (64-bit).
+   - Đã cài đặt ứng dụng Zalo PC (tải miễn phí tại https://zalo.me/pc)
+     và đăng nhập sẵn tài khoản Zalo của bạn.
+
+2. CÀI ĐẶT MÔI TRƯỜNG (CHỈ CẦN LÀM 1 LẦN DUY NHẤT):
+   - Giải nén toàn bộ thư mục ZALOTOOL ra ngoài (VD: Desktop hoặc ổ D:\ZALOTOOL).
+     (Không chạy trực tiếp bên trong cửa sổ WinRAR!)
+   - Nhấp đúp file:  1_Cai_Dat_Moi_Truong.bat
+   - Trình cài đặt sẽ tự động:
+     + Kiểm tra và tự tải cài Python 3.11 (nếu máy bạn chưa cài Python).
+     + Tạo môi trường riêng (.venv) sạch sẽ, không xung đột với máy.
+     + Cài đủ 100% thư viện: PyQt6, openpyxl, xlrd, Pillow, uiautomation, comtypes.
+
+3. MỞ ỨNG DỤNG TOOL ZALO:
+   - Mở sẵn ứng dụng Zalo PC trên máy tính.
+   - Nhấp đúp file:  2_Mo_Tool_Zalo.bat
+
+4. CẬP NHẬT PHIÊN BẢN MỚI TỪ GITHUB (MÁY BẠN BÈ):
+   - Mở Tool -> bấm nút "⬆ Cập nhật v..." ở góc trên bên phải.
+   - Ở tab "⬇ Kiểm tra & Cập nhật":
+     + Tên Kho GitHub đã được gắn sẵn (hoặc dán dạng: ten-github/ten-kho).
+     + Bấm "🔍 Kiểm tra bản mới" -> nếu có bản mới hơn sẽ hiện thông tin chi tiết.
+     + Bấm "⬇ Tải & Cập nhật ngay" -> Tool tự sao lưu bản cũ, cập nhật mã nguồn mới
+       và tự khởi động lại.
+   - AN TOÀN 100%: Cập nhật CHỈ thay mã nguồn Tool — TUYỆT ĐỐI GIỮ NGUYÊN toàn bộ
+     Data khách hàng, Lịch sử đã gửi, Chặn người lạ, Cài đặt và Báo cáo của bạn!
+
+5. ĐẨY PHIÊN BẢN MỚI LÊN GITHUB (CHỦ TOOL — KHÔNG CẦN CÀI GIT):
+   - Mở Tool -> bấm nút "⬆ Cập nhật v..." -> chọn tab "🚀 Đẩy bản mới lên GitHub (Chủ Tool)".
+   - Nhập Kho GitHub (ten-github/ten-kho), GitHub Token (quyền Contents: Read and write),
+     số phiên bản mới (VD: 1.0.1) và ghi chú cập nhật -> bấm "🚀 Đẩy bản cập nhật lên GitHub".
+   - Hệ thống tự động kiểm tra bảo mật: tuyệt đối KHÔNG đẩy thư mục data/, reports/,
+     SĐT khách hàng hay Token cá nhân lên GitHub.
+   - Khi gửi cho máy tính mới chưa cài Tool, bấm "📦 Xuất bản sạch gửi bạn bè" để tạo
+     file nén ZALOTOOL.rar đã gắn sẵn địa chỉ kho GitHub.
+
+6. CÁC BƯỚC CHẠY CHIẾN DỊCH NHANH:
+   - Bước 1: Bấm "🔌 Kiểm tra Zalo" -> bấm "🔄 Quét từ Zalo" để đọc các thẻ Phân loại.
+   - Bước 2: Bấm "📂 Nhập Excel / CSV / TXT" hoặc "📋 Dán nhanh Data" (tự chuẩn hóa SĐT VN,
+     tự đọc cột Mã căn).
+   - Bước 3: Soạn nội dung với biến {danh_xung}, {ten}, {ho_ten}, {sdt}, {ma_can}, {ghi_chu},
+     chọn thư mục ảnh (tối đa 6 ảnh/khách gửi gọn 1 lần), đặt cấu trúc lưu tên gợi nhớ
+     (VD: Tên Zalo - SĐT - Mã căn).
+   - Bước 4: Thiết lập lịch chạy / Lặp theo giờ Zalo / Chạy ngầm cố định 1 Desktop -> bấm Bắt đầu.
+   - Nếu tỉ lệ màn hình (DPI) khác biệt khiến nút bấm lệch, dùng nút "🎯 Hiệu chỉnh UI" (nhấn F8).

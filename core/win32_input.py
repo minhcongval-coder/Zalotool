@@ -1,0 +1,829 @@
+"""DPI-aware Win32 window, clipboard, mouse, and keyboard input utilities."""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import time
+from ctypes import wintypes
+from pathlib import Path
+from typing import Optional, Tuple
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+# DPI awareness
+try:
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+except Exception:
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+SW_SHOWNOACTIVATE = 4
+SW_SHOW = 5
+SW_RESTORE = 9
+
+WM_ACTIVATE = 0x0006
+WA_ACTIVE = 1
+WM_SETFOCUS = 0x0007
+WM_CONTEXTMENU = 0x007B
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_CHAR = 0x0102
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+
+MK_LBUTTON = 0x0001
+MK_RBUTTON = 0x0002
+MAPVK_VK_TO_VSC = 0
+SMTO_ABORTIFHUNG = 0x0002
+
+VK_LSHIFT = 0xA0
+VK_LCONTROL = 0xA2
+VK_LMENU = 0xA4
+
+CF_UNICODETEXT = 13
+CF_DIB = 8
+CF_HDROP = 15
+GMEM_MOVEABLE = 0x0002
+GMEM_ZEROINIT = 0x0040
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+
+VK_BACK = 0x08
+VK_TAB = 0x09
+VK_RETURN = 0x0D
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12  # Alt
+VK_ESCAPE = 0x1B
+VK_END = 0x23
+VK_DELETE = 0x2E
+VK_A = 0x41
+VK_C = 0x43
+VK_F = 0x46
+VK_I = 0x49
+VK_V = 0x56
+VK_1 = 0x31
+VK_2 = 0x32
+VK_F8 = 0x77
+
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("union", _INPUT_UNION),
+    ]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", wintypes.LONG),
+        ("top", wintypes.LONG),
+        ("right", wintypes.LONG),
+        ("bottom", wintypes.LONG),
+    ]
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [
+        ("x", wintypes.LONG),
+        ("y", wintypes.LONG),
+    ]
+
+
+class DROPFILES(ctypes.Structure):
+    _fields_ = [
+        ("pFiles", wintypes.DWORD),
+        ("pt", POINT),
+        ("fNC", wintypes.BOOL),
+        ("fWide", wintypes.BOOL),
+    ]
+
+
+# Configure Win32 function argtypes/restypes for 64-bit safety
+kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = ctypes.c_void_p
+kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalUnlock.restype = wintypes.BOOL
+kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+kernel32.GlobalFree.restype = ctypes.c_void_p
+
+user32.OpenClipboard.argtypes = [wintypes.HWND]
+user32.OpenClipboard.restype = wintypes.BOOL
+user32.EmptyClipboard.restype = wintypes.BOOL
+user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+user32.SetClipboardData.restype = ctypes.c_void_p
+user32.GetClipboardData.argtypes = [wintypes.UINT]
+user32.GetClipboardData.restype = ctypes.c_void_p
+user32.CloseClipboard.restype = wintypes.BOOL
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
+user32.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.DestroyWindow.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.SetCursorPos.restype = wintypes.BOOL
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
+user32.ScreenToClient.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+KEYSTATE_256 = ctypes.c_ubyte * 256
+user32.GetKeyboardState.argtypes = [ctypes.POINTER(KEYSTATE_256)]
+user32.GetKeyboardState.restype = wintypes.BOOL
+user32.SetKeyboardState.argtypes = [ctypes.POINTER(KEYSTATE_256)]
+user32.SetKeyboardState.restype = wintypes.BOOL
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+user32.MapVirtualKeyW.restype = wintypes.UINT
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+user32.EnumWindows.restype = wintypes.BOOL
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+if hasattr(user32, "GetDpiForWindow"):
+    user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+    user32.GetDpiForWindow.restype = wintypes.UINT
+if hasattr(user32, "GetDpiForSystem"):
+    user32.GetDpiForSystem.argtypes = []
+    user32.GetDpiForSystem.restype = wintypes.UINT
+
+
+def get_cursor_pos() -> Tuple[int, int]:
+    pt = POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return int(pt.x), int(pt.y)
+
+
+def get_foreground_window() -> int:
+    try:
+        return int(user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def is_window_on_current_virtual_desktop(hwnd: int) -> Optional[bool]:
+    """Check via Windows IVirtualDesktopManager whether hwnd sits on the currently active Virtual Desktop.
+
+    Returns True (same desktop), False (another desktop), or None if unavailable.
+    """
+    if not hwnd:
+        return None
+    try:
+        import comtypes
+
+        class _IVirtualDesktopManager(comtypes.IUnknown):
+            _iid_ = comtypes.GUID("{A5CD92FF-29BE-454C-8D04-D82879FB3F1B}")
+            _methods_ = [
+                comtypes.COMMETHOD(
+                    [],
+                    ctypes.HRESULT,
+                    "IsWindowOnCurrentVirtualDesktop",
+                    (["in"], wintypes.HWND, "topLevelWindow"),
+                    (["out"], ctypes.POINTER(wintypes.BOOL), "onCurrentDesktop"),
+                ),
+            ]
+
+        clsid = comtypes.GUID("{AA509086-5CA9-4C25-8F95-589D3C07B48A}")
+        vdm = comtypes.CoCreateInstance(clsid, interface=_IVirtualDesktopManager)
+        return bool(vdm.IsWindowOnCurrentVirtualDesktop(wintypes.HWND(hwnd)))
+    except Exception:
+        return None
+
+
+def ensure_window_visible_no_activate(hwnd: int) -> bool:
+    """Keep target window usable WITHOUT stealing focus or switching Windows Virtual Desktops."""
+    if not hwnd:
+        return False
+    h = wintypes.HWND(hwnd)
+    if not user32.IsWindow(h):
+        return False
+    # CRITICAL: If Zalo lives on another Virtual Desktop (e.g. Desktop 2 while user works on Desktop 1),
+    # NEVER call ShowWindow/SW_RESTORE/SetForegroundWindow — doing so forces Windows to switch Virtual Desktops!
+    if is_window_on_current_virtual_desktop(hwnd) is False:
+        return True
+    if user32.IsIconic(h) or not user32.IsWindowVisible(h):
+        user32.ShowWindow(h, SW_SHOWNOACTIVATE)
+    return True
+
+
+def _make_lparam(x: int, y: int) -> int:
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def bg_move_cursor(hwnd: int, screen_x: int, screen_y: int) -> bool:
+    """Send WM_MOUSEMOVE directly to hwnd client coords WITHOUT moving the physical mouse cursor."""
+    if not hwnd:
+        return False
+    h = wintypes.HWND(hwnd)
+    pt = POINT(int(screen_x), int(screen_y))
+    if not user32.ScreenToClient(h, ctypes.byref(pt)):
+        return False
+    lp = _make_lparam(pt.x, pt.y)
+    user32.PostMessageW(h, WM_MOUSEMOVE, 0, lp)
+    return True
+
+
+def bg_click_at(
+    hwnd: int,
+    screen_x: int,
+    screen_y: int,
+    button: str = "left",
+    activate: bool = True,
+) -> bool:
+    """Click client coordinates inside hwnd via PostMessageW WITHOUT touching the physical mouse cursor or popping window."""
+    if not hwnd:
+        return False
+    h = wintypes.HWND(hwnd)
+    pt = POINT(int(screen_x), int(screen_y))
+    if not user32.ScreenToClient(h, ctypes.byref(pt)):
+        return False
+    lp = _make_lparam(pt.x, pt.y)
+    if activate:
+        user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
+        user32.PostMessageW(h, WM_SETFOCUS, 0, 0)
+    user32.PostMessageW(h, WM_MOUSEMOVE, 0, lp)
+    time.sleep(0.015)
+    if button == "right":
+        user32.PostMessageW(h, WM_RBUTTONDOWN, MK_RBUTTON, lp)
+        time.sleep(0.03)
+        user32.PostMessageW(h, WM_RBUTTONUP, 0, lp)
+        time.sleep(0.04)
+        # CRITICAL: On Windows, DefWindowProc generates WM_CONTEXTMENU from physical GetMessagePos(),
+        # NOT PostMessageW's client coords! Explicitly posting WM_CONTEXTMENU with exact screen (x, y)
+        # makes Chromium/Electron fire React's onContextMenu on the exact target row without moving user's mouse!
+        screen_lp = _make_lparam(int(screen_x), int(screen_y))
+        user32.PostMessageW(h, WM_CONTEXTMENU, int(hwnd), screen_lp)
+    else:
+        user32.PostMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, lp)
+        time.sleep(0.03)
+        user32.PostMessageW(h, WM_LBUTTONUP, 0, lp)
+    return True
+
+
+def bg_press_key(hwnd: int, vk: int) -> bool:
+    """Send a key press directly to hwnd via PostMessageW WITHOUT global SendInput or focus stealing."""
+    if not hwnd:
+        return False
+    h = wintypes.HWND(hwnd)
+    scan = int(user32.MapVirtualKeyW(int(vk), MAPVK_VK_TO_VSC)) & 0xFF
+    ext = 1 if vk in (VK_END, VK_DELETE) else 0
+    lp_down = 1 | (scan << 16) | (ext << 24)
+    lp_up = 1 | (scan << 16) | (ext << 24) | (1 << 30) | (1 << 31)
+    user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
+    user32.PostMessageW(h, WM_SETFOCUS, 0, 0)
+    user32.PostMessageW(h, WM_KEYDOWN, int(vk), lp_down)
+    time.sleep(0.02)
+    user32.PostMessageW(h, WM_KEYUP, int(vk), lp_up)
+    return True
+
+
+def bg_send_hotkey(hwnd: int, *vks: int) -> bool:
+    """Send a modifier+key chord (e.g. Ctrl+V, Shift+Enter, Ctrl+A) directly to hwnd WITHOUT SetForegroundWindow!"""
+    if not hwnd or not vks:
+        return False
+    if len(vks) == 1:
+        return bg_press_key(hwnd, vks[0])
+
+    h = wintypes.HWND(hwnd)
+    modifiers = vks[:-1]
+    key_vk = int(vks[-1])
+
+    cur_tid = kernel32.GetCurrentThreadId()
+    target_tid = user32.GetWindowThreadProcessId(h, None)
+    attached = False
+    orig_state = KEYSTATE_256()
+    got_state = False
+
+    try:
+        if target_tid and target_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+        got_state = bool(user32.GetKeyboardState(ctypes.byref(orig_state)))
+        mod_state = KEYSTATE_256(*orig_state) if got_state else KEYSTATE_256()
+        for mod_vk in modifiers:
+            m = int(mod_vk)
+            if 0 <= m < 256:
+                mod_state[m] = 0x80
+            if m == VK_CONTROL:
+                mod_state[VK_LCONTROL] = 0x80
+            elif m == VK_SHIFT:
+                mod_state[VK_LSHIFT] = 0x80
+            elif m == VK_MENU:
+                mod_state[VK_LMENU] = 0x80
+        user32.SetKeyboardState(ctypes.byref(mod_state))
+
+        res = ctypes.c_size_t()
+        user32.SendMessageTimeoutW(h, WM_ACTIVATE, WA_ACTIVE, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+        user32.SendMessageTimeoutW(h, WM_SETFOCUS, 0, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+
+        # Send modifier KEYDOWN first so Chromium's internal accelerator/modifier tracker sees it
+        for mod_vk in modifiers:
+            m = int(mod_vk)
+            m_scan = int(user32.MapVirtualKeyW(m, MAPVK_VK_TO_VSC)) & 0xFF
+            user32.SendMessageTimeoutW(h, WM_KEYDOWN, m, 1 | (m_scan << 16), SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+
+        scan = int(user32.MapVirtualKeyW(key_vk, MAPVK_VK_TO_VSC)) & 0xFF
+        ext = 1 if key_vk in (VK_END, VK_DELETE) else 0
+        lp_down = 1 | (scan << 16) | (ext << 24)
+        lp_up = 1 | (scan << 16) | (ext << 24) | (1 << 30) | (1 << 31)
+
+        user32.SendMessageTimeoutW(h, WM_KEYDOWN, key_vk, lp_down, SMTO_ABORTIFHUNG, 1200, ctypes.byref(res))
+        time.sleep(0.03)
+        user32.SendMessageTimeoutW(h, WM_KEYUP, key_vk, lp_up, SMTO_ABORTIFHUNG, 1200, ctypes.byref(res))
+
+        for mod_vk in reversed(modifiers):
+            m = int(mod_vk)
+            m_scan = int(user32.MapVirtualKeyW(m, MAPVK_VK_TO_VSC)) & 0xFF
+            m_up = 1 | (m_scan << 16) | (1 << 30) | (1 << 31)
+            user32.SendMessageTimeoutW(h, WM_KEYUP, m, m_up, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+        return True
+    except Exception:
+        return False
+    finally:
+        if got_state:
+            try:
+                user32.SetKeyboardState(ctypes.byref(orig_state))
+            except Exception:
+                pass
+        if attached:
+            try:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            except Exception:
+                pass
+
+
+def bg_type_text(hwnd: int, text: str, pace_seconds: float = 0.0) -> bool:
+    """Send UTF-16 text directly to hwnd via WM_CHAR WITHOUT touching clipboard, cursor, or Virtual Desktop."""
+    if not hwnd or not text:
+        return False
+    h = wintypes.HWND(hwnd)
+    user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
+    user32.PostMessageW(h, WM_SETFOCUS, 0, 0)
+    for ch in text.replace("\r\n", "\n"):
+        utf16 = ch.encode("utf-16-le")
+        for i in range(0, len(utf16), 2):
+            cu = int.from_bytes(utf16[i:i + 2], "little")
+            user32.PostMessageW(h, WM_CHAR, cu, 1)
+        # Zalo's #richInput remounts DOM when converting emoji glyphs (e.g. ✅, 🎁, 👉, 🔥) to <img>;
+        # wait briefly after emojis so React finishes remounting and never drops subsequent characters!
+        if ord(ch) >= 0x2600 or len(utf16) > 2:
+            time.sleep(0.095)
+        elif pace_seconds > 0:
+            time.sleep(pace_seconds)
+    time.sleep(0.05)
+    return True
+
+
+def bg_type_multiline_text(hwnd: int, text: str) -> bool:
+    """Type multiline Vietnamese/emoji text directly into Zalo in background using paced WM_CHAR + Shift+Enter."""
+    if not hwnd or not text:
+        return False
+    lines = text.replace("\r\n", "\n").split("\n")
+    for idx, line in enumerate(lines):
+        if line:
+            bg_type_text(hwnd, line, pace_seconds=0.012)
+        if idx < len(lines) - 1:
+            bg_send_hotkey(hwnd, VK_SHIFT, VK_RETURN)
+            time.sleep(0.055)
+    time.sleep(0.06)
+    return True
+
+
+def get_window_rect(hwnd: int) -> Tuple[int, int, int, int]:
+    r = RECT()
+    user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
+    return int(r.left), int(r.top), int(r.right), int(r.bottom)
+
+
+def get_dpi_scale(hwnd: int = 0) -> float:
+    try:
+        if hwnd and hasattr(user32, "GetDpiForWindow"):
+            dpi = user32.GetDpiForWindow(wintypes.HWND(hwnd))
+            if dpi > 0:
+                return dpi / 96.0
+        if hasattr(user32, "GetDpiForSystem"):
+            dpi = user32.GetDpiForSystem()
+            if dpi > 0:
+                return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def bring_window_to_front(hwnd: int) -> bool:
+    """Safely restore and focus a Windows HWND across foreground lock protections."""
+    if not hwnd:
+        return False
+    h = wintypes.HWND(hwnd)
+    if not user32.IsWindow(h):
+        return False
+    if not user32.IsWindowVisible(h):
+        user32.ShowWindow(h, SW_SHOW)
+    if user32.IsIconic(h):
+        user32.ShowWindow(h, SW_RESTORE)
+
+    try:
+        user32.AllowSetForegroundWindow(wintypes.DWORD(-1))
+    except Exception:
+        pass
+
+    fg = user32.GetForegroundWindow()
+    if fg == hwnd:
+        return True
+
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    attached = False
+    if fg_tid and fg_tid != cur_tid:
+        attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+    try:
+        user32.BringWindowToTop(h)
+        user32.ShowWindow(h, SW_SHOW)
+        ok = bool(user32.SetForegroundWindow(h))
+        if not ok:
+            # Alt key tap trick unlocks Windows foreground lock cleanly
+            press_key(VK_MENU)
+            ok = bool(user32.SetForegroundWindow(h))
+        return ok
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+
+def _send_inputs(inputs: list[INPUT]) -> None:
+    arr = (INPUT * len(inputs))(*inputs)
+    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+
+def find_zalo_hwnd() -> Optional[int]:
+    """Find a top-level Zalo PC Electron window (even when hidden/minimized to system tray)."""
+    found: list[int] = []
+
+    def _cb(hwnd, _lparam):
+        try:
+            cls_buf = ctypes.create_unicode_buffer(128)
+            txt_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            user32.GetWindowTextW(hwnd, txt_buf, 256)
+            if cls_buf.value == "Chrome_WidgetWin_1" and "zalo" in txt_buf.value.lower():
+                r = RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(r))
+                if (r.right - r.left) >= 480 and (r.bottom - r.top) >= 360:
+                    found.append(int(hwnd))
+                    return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        return None
+    return found[0] if found else None
+
+
+def find_render_child_hwnd(parent_hwnd: int) -> int:
+    """Locate Chromium/Electron's Chrome_RenderWidgetHostHWND child window if present."""
+    if not parent_hwnd:
+        return 0
+    try:
+        ch = user32.FindWindowExW(wintypes.HWND(parent_hwnd), None, "Chrome_RenderWidgetHostHWND", None)
+        return int(ch or 0)
+    except Exception:
+        return 0
+
+
+def move_cursor(x: int, y: int) -> None:
+    """Move cursor smoothly to (x, y) to trigger hover-only UI buttons (e.g. Zalo chat header edit icon)."""
+    user32.SetCursorPos(int(x), int(y))
+
+
+def click_at(x: int, y: int, button: str = "left", move_delay: float = 0.06) -> None:
+    user32.SetCursorPos(int(x), int(y))
+    if move_delay > 0:
+        time.sleep(move_delay)
+    if button == "right":
+        down_flag, up_flag = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+    else:
+        down_flag, up_flag = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+
+    inp_down = INPUT(type=INPUT_MOUSE)
+    inp_down.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0)
+    inp_up = INPUT(type=INPUT_MOUSE)
+    inp_up.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)
+    _send_inputs([inp_down])
+    time.sleep(0.03)
+    _send_inputs([inp_up])
+
+
+def press_key(vk: int) -> None:
+    down = INPUT(type=INPUT_KEYBOARD)
+    down.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+    up = INPUT(type=INPUT_KEYBOARD)
+    up.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+    _send_inputs([down, up])
+
+
+def send_hotkey(*vks: int) -> None:
+    downs = []
+    ups = []
+    for vk in vks:
+        d = INPUT(type=INPUT_KEYBOARD)
+        d.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+        downs.append(d)
+    for vk in reversed(vks):
+        u = INPUT(type=INPUT_KEYBOARD)
+        u.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        ups.append(u)
+    _send_inputs(downs)
+    time.sleep(0.04)
+    _send_inputs(ups)
+
+
+def _create_msg_hwnd() -> Optional[wintypes.HWND]:
+    try:
+        return user32.CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, wintypes.HWND(-3), None, None, None)
+    except Exception:
+        return None
+
+
+def set_clipboard_text(text: str) -> bool:
+    """Thread-safe Unicode clipboard write with dedicated HWND_MESSAGE owner & retry loop."""
+    normalized = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    raw = (normalized + "\x00").encode("utf-16-le")
+    owner = _create_msg_hwnd()
+    try:
+        for _ in range(12):
+            if user32.OpenClipboard(owner):
+                h_mem = None
+                try:
+                    user32.EmptyClipboard()
+                    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+                    if not h_mem:
+                        return False
+                    ptr = kernel32.GlobalLock(h_mem)
+                    if not ptr:
+                        kernel32.GlobalFree(h_mem)
+                        return False
+                    try:
+                        ctypes.memmove(ptr, raw, len(raw))
+                    finally:
+                        kernel32.GlobalUnlock(h_mem)
+                    if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                        kernel32.GlobalFree(h_mem)
+                        return False
+                    h_mem = None  # Owned by Windows clipboard now
+                    return True
+                finally:
+                    user32.CloseClipboard()
+            time.sleep(0.03)
+        return False
+    finally:
+        if owner:
+            user32.DestroyWindow(owner)
+
+
+def get_clipboard_text() -> Optional[str]:
+    for _ in range(8):
+        if user32.OpenClipboard(None):
+            try:
+                handle = user32.GetClipboardData(CF_UNICODETEXT)
+                if not handle:
+                    return None
+                ptr = kernel32.GlobalLock(handle)
+                if not ptr:
+                    return None
+                try:
+                    return ctypes.wstring_at(ptr)
+                finally:
+                    kernel32.GlobalUnlock(handle)
+            finally:
+                user32.CloseClipboard()
+        time.sleep(0.025)
+    return None
+
+
+def set_clipboard_files(file_paths: list[str | Path]) -> bool:
+    """Copy multiple file paths onto Windows clipboard as CF_HDROP (same as Ctrl+C in File Explorer)."""
+    resolved: list[str] = []
+    for item in file_paths or []:
+        p = Path(item)
+        if p.is_file():
+            resolved.append(str(p.resolve()))
+    if not resolved:
+        return False
+
+    # UTF-16LE null-terminated list of paths ending with an extra double-null
+    files_blob = ("\x00".join(resolved) + "\x00\x00").encode("utf-16-le")
+    header = DROPFILES(pFiles=ctypes.sizeof(DROPFILES), pt=POINT(0, 0), fNC=0, fWide=1)
+    payload = bytes(header) + files_blob
+
+    owner = _create_msg_hwnd()
+    try:
+        for _ in range(12):
+            if user32.OpenClipboard(owner):
+                h_mem = None
+                try:
+                    user32.EmptyClipboard()
+                    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
+                    if not h_mem:
+                        return False
+                    ptr = kernel32.GlobalLock(h_mem)
+                    if not ptr:
+                        kernel32.GlobalFree(h_mem)
+                        return False
+                    try:
+                        ctypes.memmove(ptr, payload, len(payload))
+                    finally:
+                        kernel32.GlobalUnlock(h_mem)
+                    if not user32.SetClipboardData(CF_HDROP, h_mem):
+                        kernel32.GlobalFree(h_mem)
+                        return False
+                    h_mem = None  # Owned by Windows clipboard now
+                    return True
+                finally:
+                    user32.CloseClipboard()
+            time.sleep(0.03)
+        return False
+    finally:
+        if owner:
+            user32.DestroyWindow(owner)
+
+
+def set_clipboard_image(image_path: str | Path) -> bool:
+    """Copy an image file onto Windows clipboard as CF_DIB for pasting into Zalo."""
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(image_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img).convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, "BMP")
+        dib_bytes = buf.getvalue()[14:]  # Strip 14-byte BITMAPFILEHEADER -> BITMAPINFOHEADER + pixels
+    except Exception:
+        return False
+
+    owner = _create_msg_hwnd()
+    try:
+        for _ in range(12):
+            if user32.OpenClipboard(owner):
+                h_mem = None
+                try:
+                    user32.EmptyClipboard()
+                    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib_bytes))
+                    if not h_mem:
+                        return False
+                    ptr = kernel32.GlobalLock(h_mem)
+                    if not ptr:
+                        kernel32.GlobalFree(h_mem)
+                        h_mem = None
+                        return False
+                    try:
+                        ctypes.memmove(ptr, dib_bytes, len(dib_bytes))
+                    finally:
+                        kernel32.GlobalUnlock(h_mem)
+                    if not user32.SetClipboardData(CF_DIB, h_mem):
+                        kernel32.GlobalFree(h_mem)
+                        h_mem = None
+                        return False
+                    h_mem = None  # Owned by Windows clipboard now
+                    return True
+                finally:
+                    user32.CloseClipboard()
+            time.sleep(0.03)
+        return False
+    finally:
+        if owner:
+            user32.DestroyWindow(owner)
+
+
+def type_unicode_text(text: str) -> None:
+    """Fallback direct UTF-16 SendInput typing (with Shift+Enter for newlines)."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    for line_idx, line in enumerate(lines):
+        if line:
+            utf16 = line.encode("utf-16-le")
+            inputs: list[INPUT] = []
+            for i in range(0, len(utf16), 2):
+                code_unit = int.from_bytes(utf16[i:i + 2], "little")
+                d = INPUT(type=INPUT_KEYBOARD)
+                d.union.ki = KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+                u = INPUT(type=INPUT_KEYBOARD)
+                u.union.ki = KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+                inputs.extend([d, u])
+            # Send in chunks of 80 events
+            for start in range(0, len(inputs), 80):
+                _send_inputs(inputs[start:start + 80])
+                time.sleep(0.015)
+        if line_idx < len(lines) - 1:
+            send_hotkey(VK_SHIFT, VK_RETURN)
+            time.sleep(0.03)
+
+
+def paste_text(text: str) -> None:
+    if set_clipboard_text(text):
+        time.sleep(0.06)
+        send_hotkey(VK_CONTROL, VK_V)
+        time.sleep(0.12)
+        return
+    # Fallback if Windows clipboard is locked/unavailable
+    type_unicode_text(text)
+    time.sleep(0.1)
