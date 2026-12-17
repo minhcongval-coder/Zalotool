@@ -67,27 +67,35 @@ def render_spintax(text: str, rng: Optional[random.Random] = None) -> str:
     return out
 
 
-TOKEN_PATTERN = r"\{(?:ho_ten|ten|danh_xung|sdt|ma_can|ghi_chu|nha_mang)\}"
+TOKEN_PATTERN = r"\{(?:ho_ten|ten|ten_zalo|danh_xung|gioi_tinh|sdt|ma_can|ghi_chu|nha_mang)\}"
 
 
-def render_message(template: str, customer: CustomerRecord, use_spintax: bool = True) -> str:
-    """Render personalized message cleanly synced with customer data (no duplicate salutations or glued words)."""
+def render_message(
+    template: str,
+    customer: CustomerRecord,
+    use_spintax: bool = True,
+    zalo_name: str = "",
+) -> str:
+    """Render personalized message cleanly synced with customer data ({gioi_tinh}, {ten_zalo}, {ma_can}, {ten}, {ho_ten}, ...)."""
     text = render_spintax(template) if use_spintax else template
 
-    # Normalize accidental glued tokens/text like '{danh_xung}{ten}thông' -> '{danh_xung} {ten} thông'
+    # Normalize accidental glued tokens/text like '{gioi_tinh}{ten}thông' -> '{gioi_tinh} {ten} thông'
     text = re.sub(rf"({TOKEN_PATTERN})(?=\{{)", r"\1 ", text)
     text = re.sub(rf"({TOKEN_PATTERN})(?=[A-Za-zÀ-ỹ0-9])", r"\1 ", text)
     text = re.sub(rf"(?<=[A-Za-zÀ-ỹ0-9])({TOKEN_PATTERN})", r" \1", text)
 
     raw_full = (customer.full_name or "").strip()
     raw_first = (customer.first_name or "").strip()
+    raw_zalo = (zalo_name or "").strip() or (getattr(customer, "zalo_name", "") or "").strip()
     salutation = (customer.salutation or "").strip() or "Anh/Chị"
     has_name = bool(raw_full)
+    effective_zalo = raw_zalo or raw_full
 
-    # Smart handling of combined '{danh_xung} {ten}' and '{danh_xung} {ho_ten}'
+    sal_tok = r"\{(?:danh_xung|gioi_tinh)\}"
+
+    # Smart handling of combined '{gioi_tinh}/{danh_xung} + {ten}/{ho_ten}'
     if not has_name:
-        # Customer has no name in file -> emit salutation ONCE (never 'Anh/Chị Anh/Chị')
-        text = re.sub(r"\{danh_xung\}[ \t]*\{(?:ten|ho_ten)\}", salutation, text)
+        text = re.sub(rf"{sal_tok}[ \t]*\{{(?:ten|ho_ten)\}}", salutation, text)
         full_name = salutation
         first_name = salutation
     else:
@@ -105,13 +113,27 @@ def render_message(template: str, customer: CustomerRecord, use_spintax: bool = 
         else:
             combined_first = f"{salutation} {first_name}"
 
-        text = re.sub(r"\{danh_xung\}[ \t]*\{ho_ten\}", lambda _m: combined_full, text)
-        text = re.sub(r"\{danh_xung\}[ \t]*\{ten\}", lambda _m: combined_first, text)
+        text = re.sub(rf"{sal_tok}[ \t]*\{{ho_ten\}}", lambda _m: combined_full, text)
+        text = re.sub(rf"{sal_tok}[ \t]*\{{ten\}}", lambda _m: combined_first, text)
+
+    # Smart handling of combined '{gioi_tinh}/{danh_xung} {ten_zalo}'
+    if not effective_zalo:
+        text = re.sub(rf"{sal_tok}[ \t]*\{{ten_zalo\}}", salutation, text)
+        resolved_zalo = salutation
+    else:
+        resolved_zalo = effective_zalo
+        if resolved_zalo.lower().startswith(salutation.lower() + " ") or resolved_zalo.lower() == salutation.lower():
+            combined_zalo = resolved_zalo
+        else:
+            combined_zalo = f"{salutation} {resolved_zalo}"
+        text = re.sub(rf"{sal_tok}[ \t]*\{{ten_zalo\}}", lambda _m: combined_zalo, text)
 
     replacements = {
         "{ho_ten}": full_name,
         "{ten}": first_name,
+        "{ten_zalo}": resolved_zalo,
         "{danh_xung}": salutation,
+        "{gioi_tinh}": salutation,
         "{sdt}": customer.phone,
         "{ma_can}": (customer.unit_code or "").strip(),
         "{ghi_chu}": (customer.note or "").strip(),
@@ -129,29 +151,29 @@ DEFAULT_TEMPLATES = [
     {
         "name": "Chăm sóc & Giới thiệu thông tin",
         "content": (
-            "[Chào|Em chào|Xin chào] {danh_xung} {ten},\n"
-            "Bên em xin gửi tới {danh_xung} thông tin ưu đãi & hỗ trợ mới nhất dành riêng cho khách hàng ({sdt}).\n"
-            "Nếu {danh_xung} cần tư vấn thêm, nhắn lại giúp em nhé ạ!"
+            "[Chào|Em chào|Xin chào] {gioi_tinh} {ten},\n"
+            "Bên em xin gửi tới {gioi_tinh} thông tin ưu đãi & hỗ trợ mới nhất dành riêng cho khách hàng ({sdt}).\n"
+            "Nếu {gioi_tinh} cần tư vấn thêm, nhắn lại giúp em nhé ạ!"
         ),
-        "friend_greeting": "Em chào {danh_xung} {ten}, em xin phép kết bạn để tiện gửi thông tin hỗ trợ cho mình nhé!",
+        "friend_greeting": "Em chào {gioi_tinh} {ten}, em xin phép kết bạn để tiện gửi thông tin hỗ trợ cho mình nhé!",
     },
     {
         "name": "Gửi thông báo / Cập nhật khách cũ",
         "content": (
-            "Dạ [em chào|xin chào] {danh_xung} {ho_ten},\n"
-            "Em gửi {danh_xung} thông tin cập nhật mới nhất bên em ạ.\n"
-            "Chúc {danh_xung} một ngày làm việc hiệu quả!"
+            "Dạ [em chào|xin chào] {gioi_tinh} {ho_ten},\n"
+            "Em gửi {gioi_tinh} thông tin cập nhật mới nhất bên em ạ.\n"
+            "Chúc {gioi_tinh} một ngày làm việc hiệu quả!"
         ),
-        "friend_greeting": "Chào {danh_xung} {ten}, kết bạn Zalo để em tiện hỗ trợ thông tin nhanh hơn ạ!",
+        "friend_greeting": "Chào {gioi_tinh} {ten}, kết bạn Zalo để em tiện hỗ trợ thông tin nhanh hơn ạ!",
     },
     {
         "name": "Mời nhận tài liệu / Báo giá",
         "content": (
-            "[Em chào|Chào] {danh_xung} {ten} ạ,\n"
-            "Em vừa gửi thông tin chi tiết theo yêu cầu của {danh_xung}. "
-            "Nhờ {danh_xung} kiểm tra giúp em và phản hồi nếu cần điều chỉnh thêm nhé!"
+            "[Em chào|Chào] {gioi_tinh} {ten} ạ,\n"
+            "Em vừa gửi thông tin chi tiết theo yêu cầu của {gioi_tinh}. "
+            "Nhờ {gioi_tinh} kiểm tra giúp em và phản hồi nếu cần điều chỉnh thêm nhé!"
         ),
-        "friend_greeting": "Em là nhân viên hỗ trợ, xin phép kết bạn với {danh_xung} {ten} ạ!",
+        "friend_greeting": "Em là nhân viên hỗ trợ, xin phép kết bạn với {gioi_tinh} {ten} ạ!",
     },
 ]
 

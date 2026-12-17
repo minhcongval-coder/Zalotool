@@ -208,7 +208,7 @@ def export_remaining_customers_xlsx(
     ws.title = "Data còn lại chưa chạy"
 
     headers = [
-        "STT", "Họ tên", "Xưng hô", "SĐT", "Mã căn",
+        "STT", "Họ tên", "Giới tính", "SĐT", "Mã căn",
         "Nhà mạng", "Ghi chú", "Tình trạng SĐT",
     ]
     ws.append(headers)
@@ -231,7 +231,7 @@ def export_remaining_customers_xlsx(
         ws.append([
             stt,
             c.full_name or c.raw_name or "",
-            c.salutation or "",
+            (getattr(c, "gender", "") or c.salutation or ""),
             phone_val,
             c.unit_code or "",
             c.carrier or "",

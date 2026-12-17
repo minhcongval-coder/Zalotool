@@ -1,7 +1,7 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "released_at": "2026-12-17",
   "github_repo": "minhcongval-coder/zalotool",
   "branch": "main",
-  "changelog": "Phiên bản chuẩn v1.0.0: Gửi tin + ảnh 1 lần, lưu tên Zalo - SĐT - Mã căn, gắn Phân loại, kết bạn khi gửi thành công, lặp theo giờ Zalo, chạy ngầm cố định 1 Desktop, tự xóa hội thoại chặn người lạ và cập nhật tự động qua GitHub."
+  "changelog": "Phiên bản v1.1.0:\n- Tự động sửa lỗi font tiếng Việt khi nhập Excel/CSV/TXT (TCVN3, VNI-Windows, UTF-8 mojibake, NFC).\n- Tự động chọn 1 SĐT chuẩn Việt Nam đúng nhất cho từng dòng khách hàng (ưu tiên di động 10 số chuẩn Zalo).\n- Đổi cột 'Xưng hô' -> 'Giới tính' & nút '+ Giới tính' ({gioi_tinh}): tự nhận diện theo tên VN và tự đồng bộ đúng Giới tính thật trên hồ sơ Zalo của khách (Nam->Anh, Nữ->Chị).\n- Thêm nút '+ Tên Zalo' ({ten_zalo}) trong mục Nội dung tin nhắn.\n- Nâng cấp quét Phân loại trực tiếp từ App Zalo PC (không cắt chữ nút, hỗ trợ gõ tay nếu chưa thấy).\n- Tối ưu tốc độ gửi tin & thao tác nhanh hơn mà vẫn giữ an toàn 100% quy trình."
 }

@@ -155,6 +155,7 @@ class ZaloAbortedError(ZaloError):
 class LookupResult:
     found: bool
     display_name: str = ""
+    gender: str = ""  # "Nam" | "Nữ" | "" read directly from Zalo Profile Card
     is_friend: bool = False
     request_pending: bool = False
     incoming_request: bool = False
@@ -451,6 +452,20 @@ class ZaloDriver:
         while time.monotonic() < end:
             self._check_abort()
             time.sleep(min(0.1, max(0.01, end - time.monotonic())))
+
+    def _wait_until(
+        self,
+        predicate: Callable[[], bool],
+        timeout_s: float,
+        interval_s: float = 0.14,
+    ) -> bool:
+        """Poll predicate() responsively until True or timeout_s elapses (speeds up transitions safely)."""
+        steps = max(1, int(round(timeout_s / max(0.05, interval_s))))
+        for _ in range(steps):
+            self._sleep(interval_s)
+            if predicate():
+                return True
+        return bool(predicate())
 
     def _log(self, msg: str) -> None:
         self.log_cb(msg)
@@ -1295,7 +1310,7 @@ class ZaloDriver:
 
     def _clear_modals(self) -> None:
         self._press_zalo_key(VK_ESCAPE)
-        time.sleep(0.18)
+        time.sleep(0.10)
 
     # ------------------------------------------------------------------
     # Connection diagnostic & Label scanner
@@ -1336,46 +1351,43 @@ class ZaloDriver:
             "label_filter_found": label_filter is not None,
         }
 
-    def scan_existing_labels(self) -> List[str]:
-        """Read all existing 'Phân loại' tags from the user's open Zalo account."""
-        l, t, r, b = self.ensure_zalo_ready()
-        self._clear_modals()
-        # Switch to Messages tab (Alt+1) so filter bar is visible
-        self._send_zalo_hotkey(VK_MENU, VK_1)
-        self._sleep(0.35)
-
-        filter_region = (l, t + int(60 * self._dpi), l + int(500 * self._dpi), t + int(220 * self._dpi))
-        lbl_btn = self._find_best_control(
-            ("phân loại",),
-            region=filter_region,
-            max_nodes=700,
-            skip_aids=self.SKIP_BLOAT_AIDS,
-        )
-        if lbl_btn is not None:
-            self._click_snapshot(lbl_btn)
-        else:
-            cal = self._rel_to_abs("filter_label_btn")
-            if cal:
-                self._click_point(*cal)
-            else:
-                # Standard Zalo PC position for "Phân loại" filter dropdown
-                self._click_point(l + int(295 * self._dpi), t + int(102 * self._dpi))
-
-        self._sleep(0.5)
-        popup_region = (l + int(40 * self._dpi), t + int(105 * self._dpi), l + int(460 * self._dpi), b - int(60 * self._dpi))
-        snaps = self._scan_ui(max_nodes=1100, region=popup_region)
-
+    def _extract_labels_from_popover_snaps(
+        self,
+        snaps: List[UIElementSnapshot],
+        l: int,
+        t: int,
+        b: int,
+        anchor_btn: Optional[UIElementSnapshot] = None,
+    ) -> Tuple[List[str], Optional[UIElementSnapshot]]:
+        """Extract clean 'Phân loại' tag names from an open Zalo popover snapshot list."""
         tag_hdr = next((s for s in snaps if _norm_vi(_strip_pua(s.name)) == "theo thẻ phân loại"), None)
-        mgr_item = next((s for s in snaps if "quản lý thẻ phân loại" in _norm_vi(_strip_pua(s.name))), None)
+        mgr_item = next(
+            (s for s in snaps if any(k in _norm_vi(_strip_pua(s.name)) for k in ("quản lý thẻ phân loại", "manage labels"))),
+            None,
+        )
 
-        y_min = tag_hdr.rect[3] - 2 if tag_hdr is not None else (lbl_btn.rect[3] + 6 if lbl_btn is not None else t + int(130 * self._dpi))
-        y_max = mgr_item.rect[1] + 2 if mgr_item is not None else min(b - int(80 * self._dpi), y_min + int(420 * self._dpi))
-        x_min = (tag_hdr.rect[0] - int(90 * self._dpi)) if tag_hdr is not None else l + int(60 * self._dpi)
-        x_max = (tag_hdr.rect[2] + int(200 * self._dpi)) if tag_hdr is not None else l + int(440 * self._dpi)
+        if tag_hdr is not None:
+            y_min = tag_hdr.rect[3] - 2
+            x_min = tag_hdr.rect[0] - int(90 * self._dpi)
+            x_max = tag_hdr.rect[2] + int(220 * self._dpi)
+        elif mgr_item is not None:
+            y_min = max(t + int(60 * self._dpi), mgr_item.rect[1] - int(560 * self._dpi))
+            x_min = mgr_item.rect[0] - int(90 * self._dpi)
+            x_max = mgr_item.rect[2] + int(120 * self._dpi)
+        else:
+            y_min = anchor_btn.rect[3] + 6 if anchor_btn is not None else t + int(130 * self._dpi)
+            x_min = l + int(60 * self._dpi)
+            x_max = l + int(440 * self._dpi)
 
+        y_max = mgr_item.rect[1] + 2 if mgr_item is not None else min(b - int(60 * self._dpi), y_min + int(460 * self._dpi))
+
+        # Sort top-to-bottom by Y coordinate so scanned labels preserve exact Zalo display order
+        ordered_snaps = sorted(snaps, key=lambda s: (s.rect[1], s.rect[0]))
         labels: List[str] = []
         seen = set()
-        for s in snaps:
+        for s in ordered_snaps:
+            if s is tag_hdr or s is mgr_item:
+                continue
             cx, cy = s.center
             if not (x_min <= cx <= x_max and y_min <= cy <= y_max):
                 continue
@@ -1388,12 +1400,87 @@ class ZaloDriver:
             if s.control_type in ("MenuItemControl", "TextControl", "ButtonControl", "ListItemControl", "GroupControl"):
                 seen.add(low)
                 labels.append(clean)
+        return labels, mgr_item
 
-        # Also check "Quản lý thẻ phân loại" modal in case dropdown truncated scrolled tags
+    def scan_existing_labels(self) -> List[str]:
+        """Read ALL existing 'Phân loại' tags from the user's open Zalo PC app (portal-first + modal + header fallback)."""
+        l, t, r, b = self.ensure_zalo_ready()
+        self._clear_modals()
+
+        filter_region = (l, t + int(60 * self._dpi), l + int(500 * self._dpi), t + int(220 * self._dpi))
+        lbl_btn = self._find_best_control(
+            ("phân loại", "labels", "classify"),
+            region=filter_region,
+            max_nodes=700,
+            skip_aids=self.SKIP_BLOAT_AIDS,
+        )
+        if lbl_btn is None:
+            # Switch to Messages tab (Alt+1) so filter bar becomes visible
+            self._send_zalo_hotkey(VK_MENU, VK_1)
+            self._sleep(0.30)
+            lbl_btn = self._find_best_control(
+                ("phân loại", "labels", "classify"),
+                region=filter_region,
+                max_nodes=700,
+                skip_aids=self.SKIP_BLOAT_AIDS,
+            )
+
+        popup_region = (l + int(40 * self._dpi), t + int(100 * self._dpi), l + int(500 * self._dpi), b - int(30 * self._dpi))
+
+        def _scan_filter_popover() -> List[UIElementSnapshot]:
+            if self._win_ctrl is not None:
+                ps = self._scan_popovers(max_nodes=2200, max_depth=26, region=popup_region)
+                if any(
+                    any(k in _norm_vi(_strip_pua(s.name)) for k in ("theo thẻ phân loại", "quản lý thẻ phân loại", "manage labels"))
+                    for s in ps
+                    if s.name
+                ):
+                    return ps
+            return self._scan_ui(max_nodes=1100, region=popup_region)
+
+        def _filter_popup_opened(snaps_list: List[UIElementSnapshot]) -> bool:
+            return any(
+                any(k in _norm_vi(_strip_pua(s.name)) for k in ("theo thẻ phân loại", "quản lý thẻ phân loại", "manage labels"))
+                for s in snaps_list
+                if s.name
+            )
+
+        # Open sidebar 'Phân loại ∨' filter dropdown with multi-channel background click fallbacks
+        cal = self._rel_to_abs("filter_label_btn")
+        target_pt = lbl_btn.center if lbl_btn is not None else (cal if cal else (l + int(295 * self._dpi), t + int(102 * self._dpi)))
+
+        if lbl_btn is not None:
+            self._click_snapshot(lbl_btn)
+        else:
+            self._click_point(*target_pt)
+        self._sleep(0.35)
+        snaps = _scan_filter_popover()
+
+        if not _filter_popup_opened(snaps) and self._use_bg_win32():
+            bg_click_at(self._hwnd, *target_pt, button="left", activate=True)
+            self._sleep(0.38)
+            snaps = _scan_filter_popover()
+        if not _filter_popup_opened(snaps) and self._use_bg_win32():
+            if lbl_btn is not None and lbl_btn.control is not None and self._invoke_uia_control(lbl_btn.control, allow_legacy_default=True):
+                self._sleep(0.38)
+                snaps = _scan_filter_popover()
+        if not _filter_popup_opened(snaps) and self._use_bg_win32():
+            bg_click_at(self._hwnd, *target_pt, button="left", activate=False)
+            self._sleep(0.38)
+            snaps = _scan_filter_popover()
+
+        labels, mgr_item = self._extract_labels_from_popover_snaps(snaps, l, t, b, anchor_btn=lbl_btn)
+        seen = {_norm_vi(x) for x in labels}
+
+        # Also inspect "Quản lý thẻ phân loại" modal so scrolled/overflow tags are NEVER missed!
         if mgr_item is not None:
-            self._click_snapshot(mgr_item)
-            self._sleep(0.65)
-            modal_snaps = self._scan_ui(max_nodes=1200, region=self._modal_region())
+            self._click_popover_item(mgr_item)
+            self._sleep(0.45)
+            modal_snaps = (
+                self._scan_modal(max_nodes=1400, max_depth=26)
+                or (self._scan_popovers(max_nodes=2200, max_depth=26, region=self._modal_region()) if self._win_ctrl is not None else [])
+                or self._scan_ui(max_nodes=1200, region=self._modal_region())
+            )
             list_hdr = next((s for s in modal_snaps if "danh sách thẻ phân loại" in _norm_vi(_strip_pua(s.name))), None)
             if list_hdr is not None:
                 m_ymin = list_hdr.rect[3] - 2
@@ -1408,6 +1495,7 @@ class ZaloDriver:
                     low = _norm_vi(clean)
                     if (
                         low in self.NON_LABEL_NAMES
+                        or any(sub in low for sub in self.NON_LABEL_SUBSTRINGS)
                         or low in seen
                         or low.isdigit()
                         or "hội thoại" in low
@@ -1418,10 +1506,35 @@ class ZaloDriver:
                         seen.add(low)
                         labels.append(clean)
             self._press_zalo_key(VK_ESCAPE)
-            self._sleep(0.18)
+            self._sleep(0.14)
 
         self._press_zalo_key(VK_ESCAPE)
-        self._sleep(0.15)
+        self._sleep(0.12)
+
+        # Fallback Strategy B: If sidebar filter yielded 0 labels, try active chat #header tag icon popover!
+        if not labels and self._win_ctrl is not None:
+            header_region = (l + int(300 * self._dpi), t + int(16 * self._dpi), r - int(60 * self._dpi), t + int(145 * self._dpi))
+            hdr_btn, hdr_pt = self._find_header_label_target(header_region, "", known_labels=None)
+            if hdr_btn is not None:
+                self._click_snapshot(hdr_btn)
+                self._sleep(0.35)
+                if not self._is_label_popover_open() and self._use_bg_win32():
+                    bg_click_at(self._hwnd, *hdr_btn.center, button="left", activate=True)
+                    self._sleep(0.35)
+            elif hdr_pt is not None:
+                self._click_point(*hdr_pt)
+                self._sleep(0.35)
+            if self._is_label_popover_open():
+                hdr_pop = self._scan_popovers(max_nodes=2200, max_depth=26)
+                extra_lbls, _ = self._extract_labels_from_popover_snaps(hdr_pop, l, t, b)
+                for lb in extra_lbls:
+                    low = _norm_vi(lb)
+                    if low not in seen:
+                        seen.add(low)
+                        labels.append(lb)
+                self._press_zalo_key(VK_ESCAPE)
+                self._sleep(0.12)
+
         return labels
 
     # ------------------------------------------------------------------
@@ -1638,7 +1751,7 @@ class ZaloDriver:
         l, t, r, b = self._window_rect()
         fallback_input_pt = ((l + r) // 2, (t + b) // 2 - int(110 * self._dpi))
         self._fill_input_text(phone_edit, phone, fallback_pt=fallback_input_pt)
-        self._sleep(0.22)
+        self._sleep(0.14)
 
         search_btn = self._find_exact_in_snaps(
             modal_snaps,
@@ -1650,11 +1763,11 @@ class ZaloDriver:
         else:
             self._press_zalo_key(VK_RETURN)
 
-        # Poll up to 5.5s: inspect BOTH zl-modal AND floating ZToastManagerHolder toasts!
+        # Poll up to 5.5s (fast 0.18s cadence): inspect BOTH zl-modal AND floating ZToastManagerHolder toasts!
         # (Zalo renders 'Số điện thoại chưa đăng ký...' & hourly/daily search limits as floating toasts OUTSIDE zl-modal!)
         deadline = time.monotonic() + 5.5
         while time.monotonic() < deadline:
-            self._sleep(0.25)
+            self._sleep(0.18)
             cur_snaps = self._scan_modal(max_nodes=1200, max_depth=26)
             modal_texts = [s.name for s in cur_snaps if s.name]
             try:
@@ -1705,10 +1818,12 @@ class ZaloDriver:
                         if name_snap is not None
                         else self._extract_profile_display_name(modal_texts)
                     )
+                    profile_gender = self._extract_profile_gender(cur_snaps, modal_texts)
 
                     return LookupResult(
                         found=True,
                         display_name=display_name,
+                        gender=profile_gender,
                         is_friend=is_friend,
                         request_pending=pending,
                         incoming_request=has_accept,
@@ -1718,6 +1833,53 @@ class ZaloDriver:
         self._clear_modals()
         self._clear_modals()
         return LookupResult(found=False, reason="Không tìm thấy SĐT trên Zalo (hết thời gian chờ)")
+
+    def _extract_profile_gender(
+        self,
+        modal_snaps: List[UIElementSnapshot],
+        modal_texts: List[str],
+    ) -> str:
+        """Read customer's real Zalo gender ('Nam' or 'Nữ') from the open 'Thông tin tài khoản' Profile Modal."""
+        def _parse_gender_val(txt: str) -> str:
+            low = _norm_vi(_strip_pua(txt))
+            if low in ("nam", "male", "giới tính: nam", "giới tính nam", "gender: male"):
+                return "Nam"
+            if low in ("nữ", "nu", "female", "giới tính: nữ", "giới tính nữ", "gender: female"):
+                return "Nữ"
+            return ""
+
+        # 1) Combined single text node (e.g. 'Giới tính: Nam' / 'Giới tính: Nữ')
+        for s in modal_snaps:
+            g = _parse_gender_val(s.name)
+            if g and ("giới tính" in _norm_vi(_strip_pua(s.name)) or "gender" in _norm_vi(_strip_pua(s.name))):
+                return g
+
+        # 2) Exact row geometry: label 'Giới tính' + value 'Nam'/'Nữ' on the same row to the right (or directly below)
+        lbl_snap = next(
+            (s for s in modal_snaps if _norm_vi(_strip_pua(s.name)) in ("giới tính", "giới tính:", "gender", "gender:")),
+            None,
+        )
+        if lbl_snap is not None:
+            row_tol = int(24 * self._dpi)
+            for s in modal_snaps:
+                if s is lbl_snap:
+                    continue
+                g = _parse_gender_val(s.name)
+                if not g:
+                    continue
+                if abs(s.center[1] - lbl_snap.center[1]) <= row_tol and s.center[0] >= lbl_snap.rect[0]:
+                    return g
+                if 0 <= (s.center[1] - lbl_snap.center[1]) <= int(36 * self._dpi):
+                    return g
+
+        # 3) Sequential text fallback in modal_texts ('Giới tính' followed immediately by 'Nam' / 'Nữ')
+        cleaned_texts = [_norm_vi(_strip_pua(t)) for t in modal_texts if _strip_pua(t)]
+        for i, txt in enumerate(cleaned_texts):
+            if txt in ("giới tính", "giới tính:", "gender", "gender:") and i + 1 < len(cleaned_texts):
+                g = _parse_gender_val(cleaned_texts[i + 1])
+                if g:
+                    return g
+        return ""
 
     def _is_valid_profile_display_name(self, text: str) -> bool:
         clean = _strip_pua(text)
@@ -2303,9 +2465,9 @@ class ZaloDriver:
         # Strategy A: Copy all file paths at once via Windows CF_HDROP (1 single Ctrl+V, zero mouse move!)
         hdrop_loaded = False
         if self._paste_into_chat_composer_files(images_to_send):
-            probe_deadline = time.monotonic() + 2.6
+            probe_deadline = time.monotonic() + 2.4
             while time.monotonic() < probe_deadline:
-                self._sleep(0.25)
+                self._sleep(0.16)
                 tray_open, cnt, is_loading = self._get_image_tray_state()
                 if tray_open and (cnt > 0 or is_loading):
                     hdrop_loaded = True
@@ -2318,7 +2480,7 @@ class ZaloDriver:
                 self._check_abort()
                 if self._paste_into_chat_composer_image(img_file):
                     pasted_any = True
-                    self._sleep(0.45)
+                    self._sleep(0.32)
                 else:
                     self._log(f"  -> ⚠️ Bỏ qua ảnh không đọc/copy được: {img_file.name}")
             if not pasted_any:
@@ -2341,12 +2503,12 @@ class ZaloDriver:
             if cnt != last_cnt:
                 last_cnt = cnt
                 stable_since = time.monotonic()
-            elif cnt > 0 and not is_loading and (time.monotonic() - stable_since) >= 2.2:
+            elif cnt > 0 and not is_loading and (time.monotonic() - stable_since) >= 1.8:
                 # All readable images settled even if 1 image was rejected by Zalo
                 break
-            self._sleep(0.3)
+            self._sleep(0.18)
 
-        self._sleep(0.35)
+        self._sleep(0.20)
         self._focus_chat_composer()
         self._send_composer_and_verify(expect_tray_clear=True)
         self._log(f"  -> Đã gửi trọn bộ {expected} ảnh trong 1 lần!")
@@ -2409,13 +2571,8 @@ class ZaloDriver:
         if self._win_ctrl is not None:
             closed_ok = False
             for retry in range(2):
-                wait_end = time.monotonic() + (1.8 if retry == 0 else 1.4)
-                while time.monotonic() < wait_end:
-                    self._sleep(0.2)
-                    if not self._is_zl_modal_open():
-                        closed_ok = True
-                        break
-                if closed_ok:
+                if self._wait_until(lambda: not self._is_zl_modal_open(), 1.6 if retry == 0 else 1.2, 0.14):
+                    closed_ok = True
                     break
                 if retry == 0:
                     self._click_snapshot(msg_btn)
@@ -2427,9 +2584,9 @@ class ZaloDriver:
                     blocked=False,
                     reason="An toàn: Bấm 'Nhắn tin' nhưng hồ sơ không chuyển sang khung chat — hủy gửi!",
                 )
-            self._sleep(0.45)
+            self._sleep(0.22)
         else:
-            self._sleep(0.75)
+            self._sleep(0.45)
 
         self._close_in_chat_search()
         l, t, r, b = self._window_rect()
@@ -2484,10 +2641,10 @@ class ZaloDriver:
         self._send_composer_and_verify(expect_tray_clear=False)
 
         # Verify text send didn't hit stranger block / rate limit BEFORE uploading any images!
-        # On live Zalo PC, poll up to ~2.95s (server error bubble 'chặn không nhận tin nhắn từ người lạ' can arrive in 0.6-2.8s)
+        # Fast adaptive check: exits early ONLY on confirmed 'đã nhận'/'đã xem' delivery, else polls full ~2.55s to catch slow stranger blocks!
         active_names = tuple(x for x in (cur_title, expected_name) if x)
         if self._win_ctrl is not None:
-            for wait_step in (0.7, 0.75, 0.75, 0.75):
+            for step_idx, wait_step in enumerate((0.45, 0.60, 0.70, 0.80)):
                 self._sleep(wait_step)
                 text_err = self._check_chat_send_errors(
                     chat_region,
@@ -2496,8 +2653,18 @@ class ZaloDriver:
                 )
                 if text_err is not None:
                     return text_err
+                # Fast-path: if Zalo already confirmed 'Đã nhận' / 'Đã xem' on bottom bubble, proceed immediately to images!
+                if step_idx >= 1:
+                    try:
+                        recent_bubbles = " | ".join(self._scan_recent_message_bubbles(max_nodes=180, max_depth=24)).lower()
+                        if any(k in recent_bubbles for k in ("đã nhận", "đã xem")) and not any(
+                            mk in recent_bubbles for mk in self.SEND_BLOCKED_MARKERS
+                        ):
+                            break
+                    except Exception:
+                        pass
         else:
-            self._sleep(1.0)
+            self._sleep(0.6)
             text_err = self._check_chat_send_errors(
                 chat_region,
                 include_bottom_msg_view=True,
@@ -2514,7 +2681,7 @@ class ZaloDriver:
                 self._log(f"  -> 🛑 CHẶN AN TOÀN TRƯỚC KHI GỬI ẢNH: {img_safety_err}")
                 return SendMessageResult(success=False, blocked=False, reason=f"An toàn: {img_safety_err}")
             self._send_images_in_single_batch(images_to_send)
-            self._sleep(0.8)
+            self._sleep(0.55)
             img_err = self._check_chat_send_errors(
                 chat_region,
                 include_bottom_msg_view=True,
@@ -2786,25 +2953,21 @@ class ZaloDriver:
             lbl_btn, lbl_pt = self._find_header_label_target(header_region, target, known_labels)
             if lbl_btn is not None:
                 self._click_snapshot(lbl_btn)
-                self._sleep(0.45)
-                opened = self._is_label_popover_open()
+                opened = self._wait_until(self._is_label_popover_open, 0.55, 0.14)
                 if not opened and self._use_bg_win32():
                     # Fallback if UIA InvokePattern didn't trigger React's onClick on the tag icon
                     bg_click_at(self._hwnd, *lbl_btn.center, button="left", activate=True)
-                    self._sleep(0.45)
-                    opened = self._is_label_popover_open()
+                    opened = self._wait_until(self._is_label_popover_open, 0.55, 0.14)
             elif lbl_pt is not None:
                 self._click_point(*lbl_pt)
-                self._sleep(0.45)
-                opened = self._is_label_popover_open()
+                opened = self._wait_until(self._is_label_popover_open, 0.55, 0.14)
 
             # Strategy 2: Calibrated chat label badge
             if not opened:
                 cal = self._rel_to_abs("chat_label_btn")
                 if cal:
                     self._click_point(*cal)
-                    self._sleep(0.45)
-                    opened = self._is_label_popover_open()
+                    opened = self._wait_until(self._is_label_popover_open, 0.55, 0.14)
 
             # Strategy 3: Right-click the exact active conversation in left sidebar -> "Phân loại"
             if not opened:
@@ -2869,11 +3032,10 @@ class ZaloDriver:
                 return True, f"Đã có sẵn trong '{target}'"
 
             self._click_popover_item(chosen)
-            self._sleep(0.5)
-            # Close popover if it remains open
-            if self._is_label_popover_open():
+            # Wait responsively for popover to close after selection
+            if not self._wait_until(lambda: not self._is_label_popover_open(), 0.50, 0.14):
                 self._press_zalo_key(VK_ESCAPE)
-                self._sleep(0.15)
+                self._sleep(0.10)
 
             # Verify assignment in chat header
             state = self._header_label_state(header_region, target_norm, target_plain)
@@ -3538,10 +3700,8 @@ class ZaloDriver:
                 continue
             tried_pts.append(pt)
             self._click_point(*pt)
-            for _ in range(3):
-                self._sleep(0.35)
-                if self._is_profile_modal_open():
-                    return True
+            if self._wait_until(self._is_profile_modal_open, 0.90, 0.16):
+                return True
         return False
 
     def _find_edit_alias_in_snaps(self, snaps: List[UIElementSnapshot]) -> Optional[UIElementSnapshot]:
@@ -3579,13 +3739,11 @@ class ZaloDriver:
         edit_btn = self._find_edit_alias_in_snaps(modal_snaps)
         if edit_btn is not None:
             self._click_snapshot(edit_btn)
-            self._sleep(0.55)
-            if self._is_alias_popup_open():
+            if self._wait_until(self._is_alias_popup_open, 0.65, 0.14):
                 return True
             if self._use_bg_win32():
                 bg_click_at(self._hwnd, *edit_btn.center, button="left", activate=True)
-                self._sleep(0.55)
-                if self._is_alias_popup_open():
+                if self._wait_until(self._is_alias_popup_open, 0.65, 0.14):
                     return True
 
         # 2) Geometric detection right next to customer displayName in pi-mini-info-section
@@ -3640,7 +3798,7 @@ class ZaloDriver:
         else:
             self._press_zalo_key(VK_RETURN)
 
-        self._sleep(0.9)
+        popup_closed = self._wait_until(lambda: not self._is_alias_popup_open(), 0.90, 0.16)
         win_txt = " | ".join(self._collect_texts(max_nodes=650)).lower()
 
         if any(m in win_txt for m in self.ALIAS_UNSUPPORTED_MARKERS):
@@ -3656,9 +3814,9 @@ class ZaloDriver:
             return True, f"Đã lưu: {target_alias}"
 
         # If alias dialog is still open (click didn't submit), press Enter once more and recheck
-        if self._is_alias_popup_open():
+        if not popup_closed:
             self._press_zalo_key(VK_RETURN)
-            self._sleep(0.8)
+            popup_closed = self._wait_until(lambda: not self._is_alias_popup_open(), 0.80, 0.16)
             win_txt = " | ".join(self._collect_texts(max_nodes=650)).lower()
             if any(m in win_txt for m in self.ALIAS_UNSUPPORTED_MARKERS):
                 self._clear_modals()
@@ -3666,7 +3824,7 @@ class ZaloDriver:
             if any(m in win_txt for m in self.ALIAS_LIMIT_MARKERS):
                 self._clear_modals()
                 return False, "Đạt giới hạn đổi tên gợi nhớ (đã lưu sổ danh bạ)"
-            if self._is_alias_popup_open():
+            if not popup_closed:
                 self._clear_modals()
                 return False, "Chưa xác nhận được lưu tên trên Zalo (đã lưu sổ danh bạ)"
 
@@ -3882,7 +4040,7 @@ class ZaloDriver:
         )
         if confirm_add is not None:
             self._click_snapshot(confirm_add)
-        self._sleep(0.9)
+        self._wait_until(lambda: not self._is_zl_modal_open(), 0.90, 0.16)
         win_txt = " | ".join(self._collect_texts(max_nodes=550)).lower()
         if "vượt quá" in win_txt or "giới hạn" in win_txt:
             return "Đạt giới hạn kết bạn Zalo"

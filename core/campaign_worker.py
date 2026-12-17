@@ -25,7 +25,12 @@ from core.campaign_store import (
     select_images_from_folder,
 )
 from core.exporter import SendResultRow
-from core.vn_parser import CustomerRecord, build_customer_record
+from core.vn_parser import (
+    CustomerRecord,
+    build_customer_record,
+    gender_to_salutation,
+    infer_vn_gender_from_name,
+)
 from core.zalo_driver import (
     LookupResult,
     SendMessageResult,
@@ -237,28 +242,71 @@ class CampaignRunner:
             self.store.save_checkpoint(self.campaign_state)
         self.on_checkpoint(next_idx, len(self.customers))
 
-    def _enrich_customer_with_zalo_name(self, cust: CustomerRecord, zalo_display_name: str) -> CustomerRecord:
-        """If spreadsheet row has no name, enrich with customer's real Zalo display name."""
-        if cust.full_name.strip():
-            return cust
+    def _enrich_customer_with_zalo_name(
+        self,
+        cust: CustomerRecord,
+        zalo_display_name: str,
+        zalo_gender: str = "",
+    ) -> CustomerRecord:
+        """Enrich customer with live Zalo display name ({ten_zalo}) and live Zalo gender ({gioi_tinh}: Nam->Anh, Nữ->Chị)."""
         zname = (zalo_display_name or "").strip()
-        if not zname or zname.lower() in {
+        if zname.lower() in {
             "zalo",
             "danh sách bạn bè",
             "danh sách nhóm",
             "lời mời kết bạn",
             "thông tin tài khoản",
+            "thông tin cá nhân",
             "thêm bạn",
         }:
-            return cust
-        explicit_sal = "" if cust.salutation == self.settings.default_salutation else cust.salutation
+            zname = ""
+
+        z_gender = (zalo_gender or "").strip()
+        if z_gender.lower() in ("nam", "male"):
+            z_gender = "Nam"
+        elif z_gender.lower() in ("nữ", "nu", "female"):
+            z_gender = "Nữ"
+        else:
+            z_gender = ""
+
+        effective_gender = z_gender or (getattr(cust, "gender", "") or "").strip()
+        if not effective_gender and zname:
+            effective_gender = infer_vn_gender_from_name(zname)
+
+        if z_gender:
+            # Live Zalo profile gender always wins for {gioi_tinh}/{danh_xung}!
+            effective_sal = gender_to_salutation(z_gender, default_salutation=self.settings.default_salutation)
+        elif effective_gender and cust.salutation in ("", self.settings.default_salutation):
+            effective_sal = gender_to_salutation(effective_gender, default_salutation=self.settings.default_salutation)
+        else:
+            effective_sal = cust.salutation or self.settings.default_salutation
+
+        effective_zalo = zname or (getattr(cust, "zalo_name", "") or "").strip()
+
+        if cust.full_name.strip():
+            # Preserve exact Excel name, while attaching real Zalo name ({ten_zalo}) and live Zalo gender ({gioi_tinh})!
+            enriched = CustomerRecord.from_dict(cust.to_dict())
+            enriched.zalo_name = effective_zalo
+            enriched.gender = effective_gender
+            enriched.salutation = effective_sal
+            return enriched
+
+        if not effective_zalo:
+            enriched = CustomerRecord.from_dict(cust.to_dict())
+            enriched.gender = effective_gender
+            enriched.salutation = effective_sal
+            return enriched
+
+        explicit_sal = "" if effective_sal == self.settings.default_salutation else effective_sal
         enriched = build_customer_record(
-            raw_name=zname,
+            raw_name=effective_zalo,
             raw_phone=cust.phone,
             note=cust.note,
             salutation_raw=explicit_sal,
             default_salutation=self.settings.default_salutation,
             unit_code=cust.unit_code,
+            zalo_name=effective_zalo,
+            gender_raw=effective_gender,
         )
         if enriched.is_valid:
             enriched.extra = dict(cust.extra)
@@ -567,10 +615,34 @@ class CampaignRunner:
                         self._advance_checkpoint(row_idx, res_row)
                         self.on_log("  -> Bỏ qua vì đã là bạn bè.")
                     else:
-                        # Enrich blank spreadsheet names with customer's real Zalo display name
-                        effective_cust = self._enrich_customer_with_zalo_name(cust, lookup.display_name)
-                        personalized_msg = render_message(self.message_template, effective_cust, use_spintax=True)
-                        friend_greet = render_message(self.settings.friend_greeting_template, effective_cust, use_spintax=True)
+                        # Enrich customer with live Zalo display name ({ten_zalo}) & live Zalo gender ({gioi_tinh}: Nam->Anh, Nữ->Chị)
+                        lookup_gender = getattr(lookup, "gender", "") or ""
+                        effective_cust = self._enrich_customer_with_zalo_name(
+                            cust,
+                            lookup.display_name,
+                            zalo_gender=lookup_gender,
+                        )
+                        # Sync live Zalo gender & Zalo name back onto the active customer record for GUI table display
+                        if effective_cust.gender:
+                            cust.gender = effective_cust.gender
+                            cust.salutation = effective_cust.salutation
+                        if effective_cust.zalo_name:
+                            cust.zalo_name = effective_cust.zalo_name
+                        if lookup_gender or lookup.display_name:
+                            g_info = f" | Giới tính Zalo: {lookup_gender} ({effective_cust.salutation})" if lookup_gender else ""
+                            self.on_log(f"  -> Hồ sơ Zalo: {lookup.display_name or cust.full_name}{g_info}")
+                        personalized_msg = render_message(
+                            self.message_template,
+                            effective_cust,
+                            use_spintax=True,
+                            zalo_name=lookup.display_name,
+                        )
+                        friend_greet = render_message(
+                            self.settings.friend_greeting_template,
+                            effective_cust,
+                            use_spintax=True,
+                            zalo_name=lookup.display_name,
+                        )
                         # Always prioritize customer's real Zalo name: 'Tên Zalo của khách - SĐT'
                         alias_str = format_zalo_alias(lookup.display_name, effective_cust, effective_alias_template)
 

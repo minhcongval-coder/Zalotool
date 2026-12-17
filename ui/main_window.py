@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTabWidget,
@@ -60,6 +61,7 @@ from core.exporter import (
 from core.updater import read_local_manifest
 from core.vn_parser import (
     CustomerRecord,
+    format_gender_display,
     load_customer_file,
     parse_pasted_text,
 )
@@ -220,17 +222,22 @@ class ZaloScanThread(QThread):
 
     result_signal = pyqtSignal(object, str)
 
-    def __init__(self, mode: str, zalo_exe_path: str, calibration: dict):
+    def __init__(self, mode: str, zalo_exe_path: str, calibration: dict, background_mode: bool = True):
         super().__init__()
         self.mode = mode
         self.zalo_exe_path = zalo_exe_path
         self.calibration = calibration
+        self.background_mode = bool(background_mode)
 
     def run(self) -> None:
         drv = None
         try:
             with uia_com_scope():
-                drv = ZaloDriver(zalo_exe_path=self.zalo_exe_path, calibration=self.calibration)
+                drv = ZaloDriver(
+                    zalo_exe_path=self.zalo_exe_path,
+                    calibration=self.calibration,
+                    background_mode=self.background_mode,
+                )
                 try:
                     if self.mode == "labels":
                         labels = drv.scan_existing_labels()
@@ -451,7 +458,7 @@ class MainWindow(QMainWindow):
         self.tbl_customers = QTableWidget(0, 8)
         self.tbl_customers.setMinimumHeight(130)
         self.tbl_customers.setHorizontalHeaderLabels([
-            "STT", "Họ tên chuẩn", "Xưng hô", "SĐT chuẩn VN", "Mã căn", "Nhà mạng", "Tên lưu gợi nhớ", "Trạng thái"
+            "STT", "Họ tên chuẩn", "Giới tính", "SĐT chuẩn VN", "Mã căn", "Nhà mạng", "Tên lưu gợi nhớ", "Trạng thái"
         ])
         self.tbl_customers.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_customers.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -461,7 +468,7 @@ class MainWindow(QMainWindow):
         hdr.setMinimumSectionSize(42)
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(True)
-        for col, width in enumerate([44, 125, 64, 100, 92, 74, 145, 92]):
+        for col, width in enumerate([44, 122, 78, 98, 90, 72, 145, 92]):
             self.tbl_customers.setColumnWidth(col, width)
         self.tbl_customers.itemSelectionChanged.connect(self._update_preview)
         lay.addWidget(self.tbl_customers, stretch=1)
@@ -491,11 +498,11 @@ class MainWindow(QMainWindow):
         tpl_row.addWidget(btn_save_tpl)
         lay.addLayout(tpl_row)
 
-        # Variable insertion chips (clean 3-col grid with dedicated '+ Mã căn' button)
+        # Variable insertion chips (clean 3-col grid with '+ Giới tính', '+ Mã căn', and '+ Tên Zalo')
         chip_grid = QGridLayout()
         chip_grid.setSpacing(5)
         tokens = [
-            ("+ {danh_xung}", "{danh_xung}", "Chèn xưng hô (Anh/Chị...)"),
+            ("+ Giới tính", "{gioi_tinh}", "Chèn Giới tính / Xưng hô (Anh/Chị — tự nhận từ dữ liệu Excel & tự đồng bộ theo Giới tính Zalo của khách)"),
             ("+ {ten}", "{ten}", "Chèn tên riêng của khách hàng"),
             ("+ {ho_ten}", "{ho_ten}", "Chèn họ tên đầy đủ của khách hàng"),
             ("+ {sdt}", "{sdt}", "Chèn số điện thoại chuẩn VN"),
@@ -512,6 +519,9 @@ class MainWindow(QMainWindow):
                     "background-color: #ECFDF3; color: #027A48; border: 1px solid #A6F4C5; "
                     "border-radius: 12px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
                 )
+                self.btn_chip_unit_code = b
+            elif token == "{gioi_tinh}":
+                self.btn_chip_gender = b
             b.clicked.connect(lambda _chk=False, t=token: self._insert_token(t))
             chip_grid.addWidget(b, idx // 3, idx % 3)
 
@@ -520,11 +530,26 @@ class MainWindow(QMainWindow):
         btn_spintax.setMinimumHeight(24)
         btn_spintax.setToolTip("Chèn cụm xoay vòng nội dung ngẫu nhiên [Chào|Em chào|Xin chào]")
         btn_spintax.clicked.connect(lambda _chk=False: self._insert_token("[Chào|Em chào|Xin chào]"))
-        lbl_unit_tip = QLabel("🏠 Bấm '+ Mã căn' để chèn {ma_can} đúng từng khách")
-        lbl_unit_tip.setStyleSheet("color:#027A48; font-size:11px; background:transparent;")
+
+        self.btn_chip_zalo_name = QPushButton("+ Tên Zalo")
+        self.btn_chip_zalo_name.setObjectName("chipBtn")
+        self.btn_chip_zalo_name.setMinimumHeight(24)
+        self.btn_chip_zalo_name.setStyleSheet(
+            "background-color: #EFF8FF; color: #175CD3; border: 1px solid #B2DDFF; "
+            "border-radius: 12px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
+        )
+        self.btn_chip_zalo_name.setToolTip(
+            "Chèn biến {ten_zalo} — tự động nhận diện Tên Zalo thật của khách (hoặc cột Tên Zalo / Họ tên từ data nhập vào)"
+        )
+        self.btn_chip_zalo_name.clicked.connect(lambda _chk=False: self._insert_token("{ten_zalo}"))
+
         chip_grid.addWidget(btn_spintax, 2, 0)
-        chip_grid.addWidget(lbl_unit_tip, 2, 1, 1, 2)
+        chip_grid.addWidget(self.btn_chip_zalo_name, 2, 1, 1, 2)
         lay.addLayout(chip_grid)
+
+        lbl_unit_tip = QLabel("💡 {gioi_tinh}: khớp Giới tính Zalo | {ten_zalo}: Tên Zalo khách | 🏠 {ma_can}: Mã căn")
+        lbl_unit_tip.setStyleSheet("color:#027A48; font-size:11px; background:transparent;")
+        lay.addWidget(lbl_unit_tip)
 
         self.txt_message = QPlainTextEdit()
         self.txt_message.setMinimumHeight(76)
@@ -709,10 +734,14 @@ class MainWindow(QMainWindow):
         self.cmb_zalo_label.setEditable(True)
         self.cmb_zalo_label.setMinimumHeight(29)
         self.cmb_zalo_label.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.cmb_zalo_label.setMinimumContentsLength(10)
-        self.cmb_zalo_label.lineEdit().setPlaceholderText("Chọn hoặc quét Phân loại từ Zalo...")
+        self.cmb_zalo_label.setMinimumContentsLength(6)
+        self.cmb_zalo_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.cmb_zalo_label.lineEdit().setPlaceholderText("Chọn hoặc gõ tay đúng tên Phân loại trên Zalo...")
         self.btn_scan_labels = QPushButton("🔄 Quét từ Zalo")
         self.btn_scan_labels.setMinimumHeight(29)
+        self.btn_scan_labels.setMinimumWidth(112)
+        self.btn_scan_labels.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_scan_labels.setToolTip("Quét toàn bộ thẻ Phân loại hiện có trên ứng dụng Zalo PC đang mở")
         self.btn_scan_labels.clicked.connect(self._on_scan_zalo_labels)
         lbl_row.addWidget(self.cmb_zalo_label, stretch=1)
         lbl_row.addWidget(self.btn_scan_labels)
@@ -729,7 +758,7 @@ class MainWindow(QMainWindow):
 
         self.txt_friend_greet = QLineEdit()
         self.txt_friend_greet.setMinimumHeight(29)
-        self.txt_friend_greet.setPlaceholderText("Lời chào kết bạn (hỗ trợ {danh_xung}, {ten})...")
+        self.txt_friend_greet.setPlaceholderText("Lời chào kết bạn (hỗ trợ {gioi_tinh}, {ten}, {ten_zalo})...")
         lay.addWidget(self.txt_friend_greet)
 
         self.chk_save_alias = QCheckBox("BẮT BUỘC: Lưu Tên Zalo + SĐT + Mã căn (Đặt tên gợi nhớ):")
@@ -1196,7 +1225,7 @@ class MainWindow(QMainWindow):
             vals = [
                 str(i + 1),
                 c.full_name or "(Chưa có tên)",
-                c.salutation,
+                format_gender_display(getattr(c, "gender", ""), c.salutation),
                 c.phone or c.raw_phone,
                 c.unit_code or "-",
                 c.carrier or "-",
@@ -1409,7 +1438,12 @@ class MainWindow(QMainWindow):
             return
         self.lbl_zalo_badge.setText("⏳ Đang kiểm tra Zalo...")
         self._collect_settings_from_ui()
-        self.scan_thread = ZaloScanThread("conn", self.settings.zalo_exe_path, self.settings.calibration)
+        self.scan_thread = ZaloScanThread(
+            "conn",
+            self.settings.zalo_exe_path,
+            self.settings.calibration,
+            background_mode=self.settings.background_mode,
+        )
         self.scan_thread.result_signal.connect(self._on_conn_test_done)
         self.scan_thread.start()
 
@@ -1427,12 +1461,12 @@ class MainWindow(QMainWindow):
 
     def _update_label_note(self, labels: List[str], from_scan: bool = False) -> None:
         if not labels:
-            self.lbl_label_note.setText("Chưa có thẻ Phân loại — bấm 'Quét từ Zalo' để đồng bộ.")
+            self.lbl_label_note.setText("Chưa có thẻ Phân loại — bấm 'Quét từ Zalo' hoặc gõ tay đúng tên thẻ trên Zalo.")
             self.lbl_label_note.setToolTip("")
             return
         prefix = "📋 Phân loại từ Zalo" if from_scan else "📋 Phân loại gợi ý"
         joined = ", ".join(labels)
-        self.lbl_label_note.setText(f"{prefix} ({len(labels)}): {joined}")
+        self.lbl_label_note.setText(f"{prefix} ({len(labels)}): {joined} (có thể gõ tay nếu chưa thấy)")
         self.lbl_label_note.setToolTip("\n".join(labels))
 
     def _on_scan_zalo_labels(self) -> None:
@@ -1441,9 +1475,14 @@ class MainWindow(QMainWindow):
         self._collect_settings_from_ui()
         self.btn_scan_labels.setEnabled(False)
         self.btn_scan_labels.setText("⏳ Đang quét...")
-        self.lbl_label_note.setText("⏳ Đang mở Zalo và quét tất cả thẻ Phân loại...")
+        self.lbl_label_note.setText("⏳ Đang kết nối App Zalo trên máy và quét tất cả thẻ Phân loại...")
         self._append_log("Đang quét danh sách 'Phân loại' hiện có từ ứng dụng Zalo PC...")
-        self.scan_thread = ZaloScanThread("labels", self.settings.zalo_exe_path, self.settings.calibration)
+        self.scan_thread = ZaloScanThread(
+            "labels",
+            self.settings.zalo_exe_path,
+            self.settings.calibration,
+            background_mode=self.settings.background_mode,
+        )
         self.scan_thread.result_signal.connect(self._on_scan_labels_done)
         self.scan_thread.start()
 
@@ -1556,15 +1595,8 @@ class MainWindow(QMainWindow):
                 and self.cached_labels
                 and s.label_name.strip().lower() not in [x.strip().lower() for x in self.cached_labels]
             ):
-                ans = QMessageBox.question(
-                    self,
-                    "Kiểm tra tên Phân loại",
-                    f"Thẻ Phân loại '{s.label_name}' chưa có trong danh sách đã quét từ Zalo:\n"
-                    f"({', '.join(self.cached_labels)})\n\n"
-                    "Nếu tên không khớp, Zalo sẽ không gắn được thẻ.\nBạn vẫn muốn tiếp tục chạy?",
-                )
-                if ans != QMessageBox.StandardButton.Yes:
-                    return
+                # Allow user-typed label matching their Zalo app cleanly without blocking
+                self._append_log(f"📋 Sử dụng tên Phân loại nhập tay: '{s.label_name.strip()}' (khớp trực tiếp trên Zalo).")
 
         if self.campaign_state is None:
             self.campaign_state = self.store.save_active_dataset(self.customers, preserve_if_same=True)
@@ -1695,8 +1727,13 @@ class MainWindow(QMainWindow):
             self.tbl_results.setItem(r, c, it)
         self.tbl_results.scrollToBottom()
 
-        # Sync live status back into Panel 1 customer table (col 7 = Trạng thái)
+        # Sync live Giới tính (col 2) & Trạng thái (col 7) back into Panel 1 customer table
         if 0 <= row_idx < self.tbl_customers.rowCount():
+            if 0 <= row_idx < len(self.customers):
+                cust_obj = self.customers[row_idx]
+                g_item = self.tbl_customers.item(row_idx, 2)
+                if g_item is not None:
+                    g_item.setText(format_gender_display(getattr(cust_obj, "gender", ""), cust_obj.salutation))
             st_item = self.tbl_customers.item(row_idx, 7)
             if st_item is not None:
                 st_item.setText(row.msg_status)
