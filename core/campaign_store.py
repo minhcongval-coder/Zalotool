@@ -330,6 +330,7 @@ class CampaignSettings:
     skip_already_sent_history: bool = True
     skip_if_already_friend: bool = False
     background_mode: bool = True
+    auto_report_my_documents: bool = True  # Tự động gửi báo cáo vào 'My Documents' / 'Cloud của tôi' khi xong hoặc chạm giới hạn 00:00
     dry_run: bool = False
     image_folder: str = ""
     default_salutation: str = "Anh/Chị"
@@ -355,6 +356,7 @@ class DataStore:
         self.checkpoints_index_path = self.data_dir / "dataset_checkpoints.json"
         self.saved_contacts_path = self.data_dir / "saved_contacts.json"
         self.blocked_strangers_path = self.data_dir / "blocked_strangers.json"
+        self.zalo_check_cache_path = self.data_dir / "zalo_check_cache.json"
 
     def load_settings(self) -> CampaignSettings:
         if not self.settings_path.exists():
@@ -757,3 +759,51 @@ class DataStore:
     def save_cached_labels(self, labels: List[str]) -> None:
         clean = self._clean_labels([str(x) for x in labels])
         _write_json_atomic(self.labels_cache_path, clean)
+
+    # ------------------------------------------------------------------
+    # Persistent Zalo Phone-Existence Check Cache (zero wasted quota on resume!)
+    # ------------------------------------------------------------------
+    def load_zalo_check_cache(self) -> Dict[str, dict]:
+        if not self.zalo_check_cache_path.exists():
+            return {}
+        try:
+            data = json.loads(self.zalo_check_cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {}
+
+    def save_zalo_check_cache(self, cache: Dict[str, dict]) -> None:
+        _write_json_atomic(self.zalo_check_cache_path, cache)
+
+    def record_zalo_check(
+        self,
+        phone: str,
+        exists: bool,
+        zalo_name: str = "",
+        gender: str = "",
+        is_friend: bool = False,
+        reason: str = "",
+        cache: Optional[Dict[str, dict]] = None,
+        flush: bool = True,
+    ) -> Dict[str, dict]:
+        data = cache if isinstance(cache, dict) else self.load_zalo_check_cache()
+        if not phone:
+            return data
+        data[phone] = {
+            "phone": phone,
+            "exists": bool(exists),
+            "zalo_name": (zalo_name or "").strip(),
+            "gender": (gender or "").strip(),
+            "is_friend": bool(is_friend),
+            "reason": (reason or "").strip(),
+            "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        if flush:
+            _write_json_atomic(self.zalo_check_cache_path, data)
+        return data
+
+    def clear_zalo_check_cache(self) -> None:
+        if self.zalo_check_cache_path.exists():
+            self.zalo_check_cache_path.unlink()

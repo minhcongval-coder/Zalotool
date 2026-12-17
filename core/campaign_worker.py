@@ -7,9 +7,10 @@ import random
 import threading
 import time
 import traceback
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -97,6 +98,76 @@ def _format_duration_vi(total_seconds: int) -> str:
     if secs > 0 or not parts:
         parts.append(f"{secs} giây")
     return " ".join(parts)
+
+
+def format_campaign_my_docs_report(
+    *,
+    reason: str,
+    source_name: str,
+    total_customers: int,
+    next_index: int,
+    ok_count: int,
+    blocked_count: int,
+    not_found_or_err_count: int,
+    skipped_count: int,
+    label_name: str = "",
+    timestamp_dt: Optional[datetime] = None,
+) -> str:
+    """Format a clean Vietnamese campaign summary report for Zalo 'My Documents' / 'Cloud của tôi'.
+
+    Intentionally avoids 10-digit phone numbers so Zalo never attaches a contact preview card.
+    """
+    now_s = (timestamp_dt or datetime.now()).strftime("%d/%m/%Y %H:%M:%S")
+    src = (source_name or "").strip() or "Danh sách hiện tại"
+    remaining = max(0, int(total_customers) - int(next_index))
+    pos_line = (
+        f"Đã đi hết {total_customers}/{total_customers} dòng data"
+        if remaining == 0 and total_customers > 0
+        else f"Dòng #{min(next_index + 1, max(1, total_customers))}/{total_customers} (Còn lại: {remaining} khách)"
+    )
+    lines = [
+        "📊 BÁO CÁO TOOL ZALO CÁ NHÂN",
+        f"🕒 Thời gian: {now_s}",
+        f"📁 Data: {src} ({total_customers} khách)",
+        f"📌 Trạng thái: {reason}",
+        "----------------------------",
+        f"✅ Gửi thành công: {ok_count}",
+        f"🚫 Chặn người lạ: {blocked_count}",
+        f"❌ Không có Zalo / Lỗi: {not_found_or_err_count}",
+        f"⏭ Bỏ qua (trùng / SĐT sai / bạn bè): {skipped_count}",
+        f"📍 Vị trí tiếp theo: {pos_line}",
+    ]
+    if (label_name or "").strip():
+        lines.append(f"🏷 Phân loại: {label_name.strip()}")
+    return "\n".join(lines)
+
+
+def format_scan_my_docs_report(
+    *,
+    reason: str,
+    source_name: str,
+    found_count: int,
+    not_found_count: int,
+    invalid_removed_count: int,
+    unchecked_count: int,
+    kept_total: int,
+    timestamp_dt: Optional[datetime] = None,
+) -> str:
+    """Format a clean Vietnamese Zalo-existence scan report for Zalo 'My Documents' / 'Cloud của tôi'."""
+    now_s = (timestamp_dt or datetime.now()).strftime("%d/%m/%Y %H:%M:%S")
+    src = (source_name or "").strip() or "Danh sách hiện tại"
+    return "\n".join([
+        "🔍 BÁO CÁO QUÉT DATA TỒN TẠI ZALO",
+        f"🕒 Thời gian: {now_s}",
+        f"📁 Data: {src}",
+        f"📌 Trạng thái: {reason}",
+        "----------------------------",
+        f"✅ Có Zalo (giữ lại): {found_count}",
+        f"❌ Không có Zalo (đã loại bỏ): {not_found_count}",
+        f"🧹 SĐT sai chuẩn (đã loại bỏ): {invalid_removed_count}",
+        f"⏳ Chưa quét (giữ lại quét tiếp): {unchecked_count}",
+        f"📋 Tổng data còn lại: {kept_total} khách",
+    ])
 
 
 class CampaignRunner:
@@ -393,10 +464,49 @@ class CampaignRunner:
         actionable_done = 0
         ok_count = 0
         fail_count = 0
+        blocked_count = 0
         skipped_dup_count = 0
         skipped_invalid_count = 0
+        skipped_friend_count = 0
         aborted_reason = ""
         limit_reached = False
+        hit_rate_limit = False
+        last_my_docs_sig: Optional[Tuple[int, int, int, str]] = None
+
+        def _send_my_docs_report(reason_text: str, sig_kind: str) -> None:
+            nonlocal last_my_docs_sig
+            if not getattr(self.settings, "auto_report_my_documents", True) or self.settings.dry_run:
+                return
+            if not hasattr(self.driver, "send_report_to_my_documents"):
+                return
+            sig = (self.last_checkpoint_index, ok_count, fail_count, sig_kind)
+            if last_my_docs_sig == sig:
+                return
+            src_name = self.campaign_state.source_name if self.campaign_state else ""
+            lbl_used = self.settings.label_name.strip() if self.settings.enable_label else ""
+            not_found_or_err = max(0, fail_count - blocked_count)
+            skipped_all = skipped_dup_count + skipped_invalid_count + skipped_friend_count
+            report_msg = format_campaign_my_docs_report(
+                reason=reason_text,
+                source_name=src_name,
+                total_customers=total_customers,
+                next_index=self.last_checkpoint_index,
+                ok_count=ok_count,
+                blocked_count=blocked_count,
+                not_found_or_err_count=not_found_or_err,
+                skipped_count=skipped_all,
+                label_name=lbl_used,
+                timestamp_dt=self._now(),
+            )
+            try:
+                rep_ok, rep_msg = self.driver.send_report_to_my_documents(report_msg)
+                if rep_ok:
+                    last_my_docs_sig = sig
+                    self.on_log(f"📨 {rep_msg}")
+                else:
+                    self.on_log(f"⚠️ Chưa gửi được báo cáo My Documents: {rep_msg}")
+            except Exception as rep_err:
+                self.on_log(f"⚠️ Lỗi gửi báo cáo My Documents: {rep_err}")
 
         start_now = self._now()
         current_hour_key = (start_now.year, start_now.month, start_now.day, start_now.hour)
@@ -596,6 +706,7 @@ class CampaignRunner:
                     elif self.settings.skip_if_already_friend and lookup.is_friend:
                         self.driver.close_modals()
                         actionable_done += 1
+                        skipped_friend_count += 1
                         performed_network_action = False
                         not_found_pause = False
                         res_row = SendResultRow(
@@ -674,6 +785,7 @@ class CampaignRunner:
                             not_found_pause = is_safety_abort or is_stranger_blocked
 
                             if is_stranger_blocked:
+                                blocked_count += 1
                                 status_txt = "Chặn người lạ (Đã lưu DS)"
                                 try:
                                     self.store.record_blocked_stranger(
@@ -860,6 +972,7 @@ class CampaignRunner:
                         continue
 
                     # B) Daily search limit (or consecutive hourly limit right after reset) -> wait until 00:00 next day!
+                    hit_rate_limit = True
                     is_daily_limit = limit_kind == "daily_search" or (
                         limit_kind == "hourly_search"
                         and (consecutive_hourly_limits >= 1 or consecutive_daily_limits >= 1)
@@ -879,6 +992,10 @@ class CampaignRunner:
                             f"🌙 Zalo đạt giới hạn tìm kiếm trong ngày tại dòng #{row_idx + 1}! "
                             f"Tự động nghỉ {_format_duration_vi(wait_secs)} đến "
                             f"{target_midnight.strftime('%H:%M:%S ngày %d/%m/%Y')} rồi tiếp tục chạy..."
+                        )
+                        _send_my_docs_report(
+                            f"Zalo đạt giới hạn tìm kiếm ngày — nghỉ chờ reset 00:00 ngày {target_midnight.strftime('%d/%m')}",
+                            sig_kind="daily_limit",
                         )
                         self._sleep_until(
                             target_midnight,
@@ -1030,6 +1147,23 @@ class CampaignRunner:
         if limit_reached and not aborted_reason:
             aborted_reason = f"Đạt giới hạn {self.settings.max_per_run} khách/lượt."
 
+        # Auto-report final status to Zalo 'My Documents' / 'Cloud của tôi' when finished or rate-limited
+        if not self.stop_event.is_set() and (
+            actionable_done > 0
+            or self.last_checkpoint_index >= total_customers
+            or hit_rate_limit
+        ):
+            final_reason = (
+                aborted_reason
+                if aborted_reason
+                else (
+                    "Đã hoàn tất chạy hết danh sách khách hàng"
+                    if self.last_checkpoint_index >= total_customers
+                    else "Hoàn tất lượt chạy chiến dịch"
+                )
+            )
+            _send_my_docs_report(final_reason, sig_kind="daily_limit" if hit_rate_limit else "finished")
+
         summary = (
             f"Hoàn tất! Thành công: {ok_count} | Thất bại/Không tìm thấy: {fail_count}"
             + (f" | Bỏ qua trùng: {skipped_dup_count}" if skipped_dup_count else "")
@@ -1109,3 +1243,577 @@ class CampaignWorkerThread(QThread):
 
     def skip_wait(self) -> None:
         self.runner.skip_current_wait()
+
+
+# ----------------------------------------------------------------------
+# Ultra-Fast Zalo Phone-Existence Scanner (Filter Active Zalo Accounts Only)
+# ----------------------------------------------------------------------
+@dataclass
+class ZaloScanResult:
+    kept_customers: List[CustomerRecord] = field(default_factory=list)
+    kept_original_indices: List[int] = field(default_factory=list)
+    found_count: int = 0
+    not_found_count: int = 0
+    invalid_removed_count: int = 0
+    duplicate_removed_count: int = 0
+    unchecked_count: int = 0
+    from_cache_count: int = 0
+    hit_daily_limit: bool = False
+    stopped_early: bool = False
+    dry_run: bool = False
+    summary: str = ""
+
+
+class ZaloExistenceScanner:
+    """High-speed Zalo phone existence filter — keeps ONLY phones with active Zalo accounts (+ unchecked if paused early).
+
+    Key optimizations:
+    - Instant 0-quota pre-filter for invalid VN phones, duplicate phones, and previously verified phones in cache/history.
+    - Reuses open 'Thêm bạn' modal via driver.lookup_phone_fast(keep_modal_open=True) with 0s inter-phone delay.
+    - Enriches every found customer with real Zalo display name ({ten_zalo}) and live Zalo gender ({gioi_tinh}: Nam/Nữ).
+    - Auto-saves check progress to zalo_check_cache.json so stopping/restarting resumes with ZERO wasted quota.
+    - Respects hourly reset / daily 00:00 reset and sends summary report to Zalo 'My Documents' / 'Cloud của tôi'.
+    """
+
+    def __init__(
+        self,
+        customers: List[CustomerRecord],
+        settings: CampaignSettings,
+        store: DataStore,
+        source_name: str = "",
+        driver: Optional[ZaloDriver] = None,
+        now_fn: Optional[Callable[[], datetime]] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+        on_row_checked: Optional[Callable[[int, str, Optional[bool], CustomerRecord], None]] = None,
+        on_progress: Optional[Callable[[int, int, int, int, int], None]] = None,
+        on_countdown: Optional[Callable[[int, str], None]] = None,
+        on_finished: Optional[Callable[[ZaloScanResult], None]] = None,
+    ):
+        self.customers = [CustomerRecord.from_dict(c.to_dict()) for c in customers]
+        self.settings = settings
+        self.store = store
+        self.source_name = source_name or ""
+        self._now: Callable[[], datetime] = now_fn or datetime.now
+        self.stop_event = threading.Event()
+        self.skip_wait_event = threading.Event()
+
+        self.on_log = on_log or (lambda s: None)
+        self.on_row_checked = on_row_checked or (lambda idx, st, found, cust: None)
+        self.on_progress = on_progress or (lambda done, total, f_cnt, nf_cnt, inv_cnt: None)
+        self.on_countdown = on_countdown or (lambda secs, msg: None)
+        self.on_finished = on_finished or (lambda res: None)
+
+        self.driver = driver or ZaloDriver(
+            zalo_exe_path=settings.zalo_exe_path,
+            calibration=settings.calibration,
+            log_cb=self.on_log,
+            stop_check=self.is_stopped,
+            background_mode=settings.background_mode,
+        )
+
+    def is_stopped(self) -> bool:
+        return self.stop_event.is_set()
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+        self.skip_wait_event.set()
+
+    def skip_current_wait(self) -> None:
+        self.skip_wait_event.set()
+
+    def _sleep_until(self, target_dt: datetime, reason_prefix: str) -> None:
+        self.skip_wait_event.clear()
+        initial_rem = int(math.ceil((target_dt - self._now()).total_seconds()))
+        if initial_rem <= 0:
+            return
+        if self.settings.dry_run:
+            return
+        if initial_rem > 60 and hasattr(self.driver, "release_uia_objects"):
+            try:
+                self.driver.release_uia_objects()
+            except Exception:
+                pass
+        while not self.stop_event.is_set() and not self.skip_wait_event.is_set():
+            rem = int(math.ceil((target_dt - self._now()).total_seconds()))
+            if rem <= 0:
+                break
+            self.on_countdown(rem, f"{reason_prefix}: {_format_clock_countdown(rem)}")
+            time.sleep(1.0)
+        self.on_countdown(0, "")
+
+    def _apply_found_metadata(
+        self,
+        cust: CustomerRecord,
+        zalo_name: str = "",
+        zalo_gender: str = "",
+        is_friend: bool = False,
+    ) -> None:
+        zname = (zalo_name or "").strip()
+        if zname and zname.lower() not in {
+            "zalo",
+            "thông tin tài khoản",
+            "thông tin cá nhân",
+            "thêm bạn",
+        }:
+            cust.zalo_name = zname
+            if not cust.full_name.strip():
+                cust.full_name = zname
+                parts = zname.split()
+                cust.first_name = parts[-1] if parts else zname
+
+        zg = (zalo_gender or "").strip()
+        if zg.lower() in ("nam", "male"):
+            zg = "Nam"
+        elif zg.lower() in ("nữ", "nu", "female"):
+            zg = "Nữ"
+        else:
+            zg = ""
+
+        if zg:
+            cust.gender = zg
+            cust.salutation = gender_to_salutation(zg, default_salutation=self.settings.default_salutation)
+        elif not cust.gender and cust.zalo_name:
+            inferred = infer_vn_gender_from_name(cust.zalo_name)
+            if inferred:
+                cust.gender = inferred
+                if cust.salutation in ("", self.settings.default_salutation):
+                    cust.salutation = gender_to_salutation(inferred, default_salutation=self.settings.default_salutation)
+
+        cust.extra["zalo_verified"] = True
+        if is_friend:
+            cust.extra["zalo_is_friend"] = True
+
+    def run(self) -> ZaloScanResult:
+        total = len(self.customers)
+        if total == 0:
+            res = ZaloScanResult(summary="Không có khách hàng nào để quét Zalo.", dry_run=self.settings.dry_run)
+            self.on_finished(res)
+            return res
+
+        cache = {} if self.settings.dry_run else self.store.load_zalo_check_cache()
+        history = {} if self.settings.dry_run else self.store.load_history()
+        blocked = {} if self.settings.dry_run else self.store.load_blocked_strangers()
+
+        # row_states[i]: "invalid" | "duplicate" | "found" | "not_found" | "unchecked"
+        row_states: List[str] = ["unchecked"] * total
+        seen_phones: Set[str] = set()
+        to_check_indices: List[int] = []
+
+        found_cnt = 0
+        not_found_cnt = 0
+        invalid_cnt = 0
+        dup_cnt = 0
+        from_cache_cnt = 0
+
+        # Phase 0: Instant zero-quota pre-filtering & cache/history resolution
+        for idx, cust in enumerate(self.customers):
+            if not cust.is_valid or not cust.phone:
+                row_states[idx] = "invalid"
+                invalid_cnt += 1
+                self.on_row_checked(idx, "❌ SĐT sai (sẽ loại)", False, cust)
+                continue
+            if cust.phone in seen_phones:
+                row_states[idx] = "duplicate"
+                dup_cnt += 1
+                self.on_row_checked(idx, "⏭ Trùng SĐT (sẽ loại)", False, cust)
+                continue
+            seen_phones.add(cust.phone)
+
+            cached = cache.get(cust.phone)
+            if isinstance(cached, dict) and "exists" in cached:
+                from_cache_cnt += 1
+                if cached.get("exists"):
+                    row_states[idx] = "found"
+                    found_cnt += 1
+                    self._apply_found_metadata(
+                        cust,
+                        zalo_name=str(cached.get("zalo_name") or ""),
+                        zalo_gender=str(cached.get("gender") or ""),
+                        is_friend=bool(cached.get("is_friend")),
+                    )
+                    self.on_row_checked(idx, "✅ Có Zalo (đã quét)", True, cust)
+                else:
+                    row_states[idx] = "not_found"
+                    not_found_cnt += 1
+                    self.on_row_checked(idx, "❌ Không có Zalo (sẽ loại)", False, cust)
+                continue
+
+            # Cross-check sent history & blocked strangers (0 Zalo search quota!)
+            prev = history.get(cust.phone)
+            blk = blocked.get(cust.phone)
+            prev_st = str(prev.get("status", "")).lower() if isinstance(prev, dict) else ""
+            if blk is not None or any(k in prev_st for k in ("thành công", "chặn người lạ", "đã là bạn bè")):
+                from_cache_cnt += 1
+                row_states[idx] = "found"
+                found_cnt += 1
+                blk_zname = str(blk.get("zalo_name") or "") if isinstance(blk, dict) else ""
+                self._apply_found_metadata(cust, zalo_name=blk_zname)
+                self.on_row_checked(idx, "✅ Có Zalo (từ lịch sử)", True, cust)
+                continue
+            if "chưa đăng ký" in prev_st or "không tìm thấy" in prev_st:
+                from_cache_cnt += 1
+                row_states[idx] = "not_found"
+                not_found_cnt += 1
+                self.on_row_checked(idx, "❌ Không có Zalo (từ lịch sử)", False, cust)
+                continue
+
+            to_check_indices.append(idx)
+
+        done_cnt = found_cnt + not_found_cnt + invalid_cnt + dup_cnt
+        self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt)
+        mode_tag = "GIẢ LẬP" if self.settings.dry_run else "SIÊU TỐC TRÊN ZALO PC"
+        self.on_log(
+            f"=== 🔍 QUÉT DATA TỒN TẠI ZALO ({mode_tag}): Tổng {total} dòng | "
+            f"SĐT sai: {invalid_cnt} | Trùng: {dup_cnt} | Từ bộ nhớ đệm: {from_cache_cnt} | "
+            f"Cần quét trực tiếp: {len(to_check_indices)} ==="
+        )
+
+        hourly_enabled = bool(self.settings.hourly_repeat_enabled and int(self.settings.hourly_quota or 0) > 0)
+        hourly_quota = max(1, int(self.settings.hourly_quota or 50))
+        start_now = self._now()
+        current_hour_key = (start_now.year, start_now.month, start_now.day, start_now.hour)
+        hourly_done = 0
+        consecutive_hourly_limits = 0
+        consecutive_daily_limits = 0
+        hit_daily_limit = False
+        stopped_early = False
+        stop_reason = ""
+        dirty_cache_count = 0
+        my_docs_sent = False
+
+        def _build_current_counts() -> Tuple[int, int]:
+            unchk = sum(1 for st in row_states if st == "unchecked")
+            kept_n = sum(1 for st in row_states if st in ("found", "unchecked"))
+            return unchk, kept_n
+
+        def _send_scan_my_docs(reason_text: str) -> None:
+            nonlocal my_docs_sent
+            if my_docs_sent or self.settings.dry_run or not getattr(self.settings, "auto_report_my_documents", True):
+                return
+            if not hasattr(self.driver, "send_report_to_my_documents"):
+                return
+            unchk, kept_n = _build_current_counts()
+            msg = format_scan_my_docs_report(
+                reason=reason_text,
+                source_name=self.source_name,
+                found_count=found_cnt,
+                not_found_count=not_found_cnt,
+                invalid_removed_count=invalid_cnt + dup_cnt,
+                unchecked_count=unchk,
+                kept_total=kept_n,
+                timestamp_dt=self._now(),
+            )
+            try:
+                ok_rep, rep_msg = self.driver.send_report_to_my_documents(msg)
+                if ok_rep:
+                    my_docs_sent = True
+                    self.on_log(f"📨 {rep_msg}")
+                else:
+                    self.on_log(f"⚠️ Chưa gửi được báo cáo My Documents: {rep_msg}")
+            except Exception as rep_err:
+                self.on_log(f"⚠️ Lỗi gửi báo cáo My Documents: {rep_err}")
+
+        # Phase 1: High-speed live Zalo lookup loop
+        q_pos = 0
+        try:
+            while q_pos < len(to_check_indices):
+                if self.stop_event.is_set():
+                    stopped_early = True
+                    stop_reason = "Đã dừng quét theo yêu cầu."
+                    break
+
+                now_dt = self._now()
+                if hourly_enabled:
+                    now_hk = (now_dt.year, now_dt.month, now_dt.day, now_dt.hour)
+                    if now_hk != current_hour_key:
+                        current_hour_key = now_hk
+                        hourly_done = 0
+
+                idx = to_check_indices[q_pos]
+                cust = self.customers[idx]
+
+                if self.settings.dry_run:
+                    time.sleep(0.02)
+                    # Deterministic dry-run preview (approx 75% exists so user can preview clearly)
+                    sim_exists = (int(cust.phone[-2:]) % 4) != 0 if cust.phone[-2:].isdigit() else True
+                    if sim_exists:
+                        row_states[idx] = "found"
+                        found_cnt += 1
+                        self._apply_found_metadata(cust, zalo_name=cust.full_name or f"Zalo {cust.phone[-4:]}")
+                        self.on_row_checked(idx, "✅ Có Zalo (Giả lập)", True, cust)
+                    else:
+                        row_states[idx] = "not_found"
+                        not_found_cnt += 1
+                        self.on_row_checked(idx, "❌ Không có Zalo (Giả lập)", False, cust)
+                    done_cnt += 1
+                    self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt)
+                    q_pos += 1
+                    continue
+
+                try:
+                    if hasattr(self.driver, "lookup_phone_fast"):
+                        lookup = self.driver.lookup_phone_fast(cust.phone, keep_modal_open=True)
+                    else:
+                        lookup = self.driver.lookup_phone(cust.phone)
+                        if hasattr(self.driver, "close_modals"):
+                            self.driver.close_modals()
+
+                    hourly_done += 1
+                    consecutive_hourly_limits = 0
+                    consecutive_daily_limits = 0
+
+                    if lookup.found:
+                        row_states[idx] = "found"
+                        found_cnt += 1
+                        self._apply_found_metadata(
+                            cust,
+                            zalo_name=lookup.display_name,
+                            zalo_gender=getattr(lookup, "gender", "") or "",
+                            is_friend=lookup.is_friend,
+                        )
+                        self.store.record_zalo_check(
+                            cust.phone,
+                            exists=True,
+                            zalo_name=lookup.display_name,
+                            gender=getattr(lookup, "gender", "") or "",
+                            is_friend=lookup.is_friend,
+                            reason=lookup.reason,
+                            cache=cache,
+                            flush=False,
+                        )
+                        g_txt = f" ({cust.gender})" if cust.gender else ""
+                        self.on_row_checked(idx, "✅ Có Zalo", True, cust)
+                        self.on_log(
+                            f"  [#{idx + 1}] ✅ CÓ ZALO: {cust.phone} -> {lookup.display_name or cust.full_name}{g_txt}"
+                        )
+                    else:
+                        row_states[idx] = "not_found"
+                        not_found_cnt += 1
+                        self.store.record_zalo_check(
+                            cust.phone,
+                            exists=False,
+                            reason=lookup.reason,
+                            cache=cache,
+                            flush=False,
+                        )
+                        self.on_row_checked(idx, "❌ Không có Zalo", False, cust)
+                        self.on_log(f"  [#{idx + 1}] ❌ KHÔNG CÓ ZALO (loại): {cust.phone}")
+
+                    dirty_cache_count += 1
+                    if dirty_cache_count >= 5:
+                        self.store.save_zalo_check_cache(cache)
+                        dirty_cache_count = 0
+
+                    done_cnt += 1
+                    self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt)
+                    q_pos += 1
+
+                    # Optional hourly quota pacing when enabled (keeps account safe during multi-thousand scans)
+                    if hourly_enabled and hourly_done >= hourly_quota and q_pos < len(to_check_indices):
+                        if dirty_cache_count > 0:
+                            self.store.save_zalo_check_cache(cache)
+                            dirty_cache_count = 0
+                        if hasattr(self.driver, "close_modals"):
+                            self.driver.close_modals()
+                        target_reset = hour_bucket_reset(current_hour_key, buffer_seconds=15)
+                        wait_secs = int(math.ceil((target_reset - self._now()).total_seconds()))
+                        if wait_secs > 0:
+                            self.on_log(
+                                f"⏰ Đã quét {hourly_done}/{hourly_quota} SĐT trong khung giờ — "
+                                f"nghỉ chờ reset giờ Zalo tới {target_reset.strftime('%H:%M:%S')} rồi quét tiếp..."
+                            )
+                            self._sleep_until(target_reset, f"⏰ Quét Zalo: nghỉ chờ reset {target_reset.strftime('%H:%M')}")
+                        if not self.stop_event.is_set():
+                            now_after = self._now()
+                            current_hour_key = (now_after.year, now_after.month, now_after.day, now_after.hour)
+                            hourly_done = 0
+
+                except ZaloAbortedError:
+                    stopped_early = True
+                    stop_reason = "Đã dừng quét theo yêu cầu."
+                    break
+                except ZaloRateLimitError as rate_err:
+                    if dirty_cache_count > 0:
+                        self.store.save_zalo_check_cache(cache)
+                        dirty_cache_count = 0
+                    limit_kind = getattr(rate_err, "limit_kind", "generic")
+
+                    if (
+                        hourly_enabled
+                        and limit_kind == "hourly_search"
+                        and consecutive_hourly_limits == 0
+                        and consecutive_daily_limits == 0
+                    ):
+                        consecutive_hourly_limits += 1
+                        target_reset = next_clock_hour_reset(self._now(), buffer_seconds=15)
+                        self.on_log(
+                            f"⏰ {rate_err} Nghỉ chờ reset giờ Zalo tới {target_reset.strftime('%H:%M:%S')} rồi quét tiếp..."
+                        )
+                        self._sleep_until(target_reset, f"⏰ Quét Zalo giới hạn giờ — chờ {target_reset.strftime('%H:%M')}")
+                        if self.stop_event.is_set():
+                            stopped_early = True
+                            stop_reason = "Đã dừng quét theo yêu cầu."
+                            break
+                        now_after = self._now()
+                        current_hour_key = (now_after.year, now_after.month, now_after.day, now_after.hour)
+                        hourly_done = 0
+                        continue
+
+                    is_daily = limit_kind == "daily_search" or (
+                        limit_kind == "hourly_search" and (consecutive_hourly_limits >= 1 or consecutive_daily_limits >= 1)
+                    )
+                    if is_daily:
+                        hit_daily_limit = True
+                        if hourly_enabled and self.settings.auto_wait_midnight_on_daily_limit and consecutive_daily_limits == 0:
+                            consecutive_daily_limits += 1
+                            consecutive_hourly_limits = 0
+                            target_midnight = next_midnight_reset(self._now(), buffer_seconds=30)
+                            self.on_log(
+                                f"🌙 Zalo đạt giới hạn tìm kiếm ngày khi đang quét! "
+                                f"Gửi báo cáo vào My Documents và tự nghỉ tới {target_midnight.strftime('%H:%M:%S %d/%m')}..."
+                            )
+                            _send_scan_my_docs(
+                                f"Zalo đạt giới hạn tìm kiếm ngày — nghỉ chờ reset 00:00 ngày {target_midnight.strftime('%d/%m')}"
+                            )
+                            self._sleep_until(target_midnight, f"🌙 Chờ Zalo reset 00:00 ngày {target_midnight.strftime('%d/%m')}")
+                            if self.stop_event.is_set():
+                                stopped_early = True
+                                stop_reason = "Đã dừng quét theo yêu cầu."
+                                break
+                            now_after = self._now()
+                            current_hour_key = (now_after.year, now_after.month, now_after.day, now_after.hour)
+                            hourly_done = 0
+                            my_docs_sent = False
+                            continue
+
+                    stop_reason = str(rate_err)
+                    self.on_log(f"!!! DỪNG QUÉT AN TOÀN: {stop_reason}")
+                    break
+                except (ZaloNotLoggedInError, ZaloNotRunningError) as fatal_err:
+                    stop_reason = str(fatal_err)
+                    self.on_log(f"!!! DỪNG QUÉT: {stop_reason}")
+                    break
+                except Exception as err:
+                    # Keep row unchecked on unexpected transient error so zero good data is wrongly deleted
+                    self.on_log(f"  [#{idx + 1}] ⚠️ Lỗi tạm thời khi quét {cust.phone} (giữ lại): {err}")
+                    q_pos += 1
+        finally:
+            if not self.settings.dry_run:
+                if dirty_cache_count > 0:
+                    try:
+                        self.store.save_zalo_check_cache(cache)
+                    except Exception:
+                        pass
+                try:
+                    if hasattr(self.driver, "close_modals"):
+                        self.driver.close_modals()
+                except Exception:
+                    pass
+
+        kept_customers: List[CustomerRecord] = []
+        kept_indices: List[int] = []
+        unchecked_cnt = 0
+        for idx, st in enumerate(row_states):
+            if st == "found":
+                kept_customers.append(self.customers[idx])
+                kept_indices.append(idx)
+            elif st == "unchecked":
+                unchecked_cnt += 1
+                kept_customers.append(self.customers[idx])
+                kept_indices.append(idx)
+
+        if not stopped_early and (hit_daily_limit or unchecked_cnt == 0 or found_cnt > 0 or not_found_cnt > 0):
+            final_reason = (
+                stop_reason
+                if stop_reason
+                else (
+                    "Đã quét xong 100% data và lọc sạch chỉ giữ lại các SĐT có Zalo"
+                    if unchecked_cnt == 0
+                    else "Hoàn tất lượt quét data có Zalo"
+                )
+            )
+            _send_scan_my_docs(final_reason)
+
+        summary = (
+            f"Quét Zalo hoàn tất! ✅ Có Zalo: {found_cnt} | ❌ Đã loại không có Zalo: {not_found_cnt}"
+            + (f" | 🧹 Loại SĐT sai/trùng: {invalid_cnt + dup_cnt}" if (invalid_cnt + dup_cnt) else "")
+            + (f" | ⏳ Còn chưa quét: {unchecked_cnt}" if unchecked_cnt else "")
+            + f" -> Còn lại: {len(kept_customers)} data sạch"
+            + (f" ({stop_reason})" if stop_reason else "")
+        )
+        self.on_log(f"=== {summary} ===")
+
+        result = ZaloScanResult(
+            kept_customers=kept_customers,
+            kept_original_indices=kept_indices,
+            found_count=found_cnt,
+            not_found_count=not_found_cnt,
+            invalid_removed_count=invalid_cnt,
+            duplicate_removed_count=dup_cnt,
+            unchecked_count=unchecked_cnt,
+            from_cache_count=from_cache_cnt,
+            hit_daily_limit=hit_daily_limit,
+            stopped_early=stopped_early,
+            dry_run=self.settings.dry_run,
+            summary=summary,
+        )
+        self.on_finished(result)
+        return result
+
+
+class ZaloExistenceScanThread(QThread):
+    """PyQt6 background thread wrapper for high-speed ZaloExistenceScanner."""
+
+    log_signal = pyqtSignal(str)
+    row_checked_signal = pyqtSignal(int, str, object, object)
+    progress_signal = pyqtSignal(int, int, int, int, int)
+    countdown_signal = pyqtSignal(int, str)
+    finished_signal = pyqtSignal(object)
+
+    def __init__(
+        self,
+        customers: List[CustomerRecord],
+        settings: CampaignSettings,
+        store: DataStore,
+        source_name: str = "",
+    ):
+        super().__init__()
+        self.scanner = ZaloExistenceScanner(
+            customers=customers,
+            settings=settings,
+            store=store,
+            source_name=source_name,
+            on_log=self.log_signal.emit,
+            on_row_checked=self.row_checked_signal.emit,
+            on_progress=self.progress_signal.emit,
+            on_countdown=self.countdown_signal.emit,
+            on_finished=self.finished_signal.emit,
+        )
+
+    def run(self) -> None:
+        with uia_com_scope():
+            try:
+                self.scanner.run()
+            except Exception as exc:
+                self.log_signal.emit(f"!!! Lỗi luồng quét data Zalo ({type(exc).__name__}): {exc}")
+                self.finished_signal.emit(
+                    ZaloScanResult(
+                        kept_customers=list(self.scanner.customers),
+                        kept_original_indices=list(range(len(self.scanner.customers))),
+                        unchecked_count=len(self.scanner.customers),
+                        stopped_early=True,
+                        dry_run=self.scanner.settings.dry_run,
+                        summary=f"Quét Zalo dừng do lỗi: {exc}",
+                    )
+                )
+            finally:
+                try:
+                    self.scanner.driver.release_uia_objects()
+                except Exception:
+                    pass
+
+    def stop(self) -> None:
+        self.scanner.request_stop()
+
+    def skip_wait(self) -> None:
+        self.scanner.skip_current_wait()

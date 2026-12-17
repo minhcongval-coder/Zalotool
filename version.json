@@ -1,7 +1,7 @@
 {
-  "version": "1.1.1",
+  "version": "1.2.0",
   "released_at": "2026-12-17",
   "github_repo": "minhcongval-coder/zalotool",
   "branch": "main",
-  "changelog": "Cập nhật TOOL ZALO CÁ NHÂN phiên bản v1.1.1"
+  "changelog": "Phiên bản v1.2.0:\n- Thêm nút 'Quét Data có Zalo (Lọc siêu tốc)' ở Panel 1: quét toàn bộ data tốc độ cao nhất, tự loại bỏ SĐT sai chuẩn, số trùng và các số không có Zalo; tự động lưu Tên Zalo & Giới tính thật kèm bộ nhớ đệm (zalo_check_cache) chống quét trùng.\n- Thêm nút 'BC My Documents' + nút gửi báo cáo ngay ở thanh trên cùng: tự động gửi báo cáo tổng kết cố định vào 'My Documents' / 'Cloud của tôi' trên Zalo chính đang chạy khi xong hoặc khi bị hạn chế tìm kiếm đến 00:00.\n- Sửa triệt để lỗi cắt chữ nút 'Quét từ Zalo' ở Panel 3 trên màn hình laptop."
 }

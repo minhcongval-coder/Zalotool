@@ -51,7 +51,12 @@ from core.campaign_store import (
     list_images_in_folder,
     render_message,
 )
-from core.campaign_worker import CampaignWorkerThread
+from core.campaign_worker import (
+    CampaignWorkerThread,
+    ZaloExistenceScanThread,
+    ZaloScanResult,
+    format_campaign_my_docs_report,
+)
 from core.exporter import (
     SendResultRow,
     export_contacts_vcf,
@@ -218,16 +223,24 @@ QProgressBar::chunk {
 
 
 class ZaloScanThread(QThread):
-    """Background worker to scan Zalo connection or existing 'Phân loại' tags."""
+    """Background worker to scan Zalo connection, existing 'Phân loại' tags, or send a 'My Documents' report."""
 
     result_signal = pyqtSignal(object, str)
 
-    def __init__(self, mode: str, zalo_exe_path: str, calibration: dict, background_mode: bool = True):
+    def __init__(
+        self,
+        mode: str,
+        zalo_exe_path: str,
+        calibration: dict,
+        background_mode: bool = True,
+        payload_text: str = "",
+    ):
         super().__init__()
         self.mode = mode
         self.zalo_exe_path = zalo_exe_path
         self.calibration = calibration
         self.background_mode = bool(background_mode)
+        self.payload_text = payload_text or ""
 
     def run(self) -> None:
         drv = None
@@ -242,6 +255,9 @@ class ZaloScanThread(QThread):
                     if self.mode == "labels":
                         labels = drv.scan_existing_labels()
                         self.result_signal.emit(labels, "")
+                    elif self.mode == "my_docs_report":
+                        ok, msg = drv.send_report_to_my_documents(self.payload_text)
+                        self.result_signal.emit((ok, msg), "" if ok else msg)
                     else:
                         info = drv.test_connection()
                         self.result_signal.emit(info, "")
@@ -310,6 +326,7 @@ class MainWindow(QMainWindow):
         self.result_rows: List[SendResultRow] = []
         self.worker: Optional[CampaignWorkerThread] = None
         self.scan_thread: Optional[ZaloScanThread] = None
+        self.exist_scan_thread: Optional[ZaloExistenceScanThread] = None
         self._is_paused = False
         self._ok_count = 0
         self._fail_count = 0
@@ -365,6 +382,36 @@ class MainWindow(QMainWindow):
         title_col.addWidget(lbl_sub)
         h_lay.addLayout(title_col, stretch=1)
 
+        # Red-box Header Control: Auto Report to Zalo 'My Documents' / 'Cloud của tôi' when finished or 00:00 limited
+        self.report_capsule = QFrame()
+        self.report_capsule.setStyleSheet(
+            "QFrame { background-color: #ECFDF3; border: 1px solid #A6F4C5; border-radius: 12px; }"
+        )
+        rep_lay = QHBoxLayout(self.report_capsule)
+        rep_lay.setContentsMargins(8, 2, 4, 2)
+        rep_lay.setSpacing(4)
+        self.chk_auto_report_my_docs = QCheckBox("📨 BC My Documents")
+        self.chk_auto_report_my_docs.setStyleSheet(
+            "font-weight: 700; font-size: 11px; color: #027A48; background: transparent; border: none;"
+        )
+        self.chk_auto_report_my_docs.setToolTip(
+            "Tự động gửi báo cáo tổng kết vào 'My Documents' / 'Cloud của tôi' trên Zalo chính đang chạy "
+            "khi chạy xong hoặc khi bị hạn chế tìm kiếm đến 00:00."
+        )
+        self.chk_auto_report_my_docs.toggled.connect(self._on_auto_report_toggled)
+        self.btn_send_report_now = QPushButton("📤")
+        self.btn_send_report_now.setFixedSize(26, 22)
+        self.btn_send_report_now.setStyleSheet(
+            "QPushButton { background: #FFFFFF; border: 1px solid #A6F4C5; border-radius: 8px; padding: 0px; font-size: 11px; }"
+            "QPushButton:hover { background: #D1FADF; }"
+        )
+        self.btn_send_report_now.setToolTip(
+            "Gửi ngay 1 báo cáo trạng thái hiện tại vào 'My Documents' trên Zalo (hoạt động cả khi bị chặn tìm SĐT đến 00:00)"
+        )
+        self.btn_send_report_now.clicked.connect(self._on_send_my_docs_report_now)
+        rep_lay.addWidget(self.chk_auto_report_my_docs)
+        rep_lay.addWidget(self.btn_send_report_now)
+
         self.lbl_zalo_badge = QLabel("⚪ Chưa kiểm tra Zalo")
         self.lbl_zalo_badge.setStyleSheet(
             "background:#F2F4F7; color:#344054; border-radius:12px; padding:4px 10px; font-weight:600; border:none;"
@@ -379,6 +426,7 @@ class MainWindow(QMainWindow):
         btn_sample = QPushButton("📄 Nạp Data Mẫu")
         btn_sample.clicked.connect(self._on_load_sample)
 
+        h_lay.addWidget(self.report_capsule)
         h_lay.addWidget(self.lbl_zalo_badge)
         h_lay.addWidget(btn_check_zalo)
         h_lay.addWidget(btn_calibrate)
@@ -432,6 +480,33 @@ class MainWindow(QMainWindow):
         btn_grid.addWidget(btn_clean, 1, 0)
         btn_grid.addWidget(btn_clear, 1, 1)
         lay.addLayout(btn_grid)
+
+        # Green-box Panel 1 Action: Ultra-Fast Zalo Data Existence Scanner (keeps ONLY active Zalo numbers!)
+        zalo_scan_row = QHBoxLayout()
+        zalo_scan_row.setSpacing(6)
+        self.btn_scan_zalo_data = QPushButton("🔍 Quét Data có Zalo (Lọc siêu tốc)")
+        self.btn_scan_zalo_data.setMinimumHeight(29)
+        self.btn_scan_zalo_data.setStyleSheet(
+            "QPushButton { background-color: #ECFDF3; color: #027A48; border: 1.5px solid #6CE9A6; "
+            "border-radius: 6px; font-weight: 700; padding: 4px 10px; }"
+            "QPushButton:hover { background-color: #D1FADF; border-color: #12B76A; }"
+            "QPushButton:disabled { background-color: #F2F4F7; color: #98A2B3; border-color: #EAECF0; }"
+        )
+        self.btn_scan_zalo_data.setToolTip(
+            "Quét tốc độ cao toàn bộ danh sách trên Zalo PC: tự lọc bỏ SĐT sai chuẩn và loại bỏ các số không có Zalo, "
+            "chỉ giữ lại các khách có Zalo kèm Tên Zalo & Giới tính thật (tự lưu bộ nhớ đệm tránh quét trùng)."
+        )
+        self.btn_scan_zalo_data.clicked.connect(self._on_start_zalo_data_scan)
+
+        self.btn_stop_scan_zalo = QPushButton("⏹ Dừng quét")
+        self.btn_stop_scan_zalo.setObjectName("dangerBtn")
+        self.btn_stop_scan_zalo.setMinimumHeight(29)
+        self.btn_stop_scan_zalo.setVisible(False)
+        self.btn_stop_scan_zalo.clicked.connect(self._on_stop_zalo_data_scan)
+
+        zalo_scan_row.addWidget(self.btn_scan_zalo_data, stretch=1)
+        zalo_scan_row.addWidget(self.btn_stop_scan_zalo)
+        lay.addLayout(zalo_scan_row)
 
         self.lbl_data_stats = QLabel("Chưa có dữ liệu khách hàng. Hãy nhập file Excel/CSV hoặc dán danh sách.")
         self.lbl_data_stats.setWordWrap(True)
@@ -704,11 +779,11 @@ class MainWindow(QMainWindow):
         hourly_row.addStretch()
         hourly_lay.addLayout(hourly_row)
 
-        self.chk_wait_midnight = QCheckBox("🌙 Nếu Zalo giới hạn tìm kiếm ngày -> tự nghỉ tới 00:00 ngày sau chạy tiếp")
+        self.chk_wait_midnight = QCheckBox("🌙 Giới hạn ngày -> nghỉ tới 00:00 chạy tiếp")
         self.chk_wait_midnight.setStyleSheet("color:#1E40AF; font-size:11px; font-weight:600; background:transparent;")
         self.chk_wait_midnight.setToolTip(
-            "Khi Zalo báo hết lượt tìm kiếm trong ngày, tool tự đếm ngược nghỉ tới 00:00 ngày hôm sau "
-            "rồi tiếp tục chạy từ đúng vị trí đang dừng."
+            "Khi Zalo báo hết lượt tìm kiếm trong ngày, tool tự gửi báo cáo vào My Documents (nếu bật) "
+            "và đếm ngược nghỉ tới 00:00 ngày hôm sau rồi tiếp tục chạy từ đúng vị trí đang dừng."
         )
         hourly_lay.addWidget(self.chk_wait_midnight)
 
@@ -761,7 +836,7 @@ class MainWindow(QMainWindow):
         self.txt_friend_greet.setPlaceholderText("Lời chào kết bạn (hỗ trợ {gioi_tinh}, {ten}, {ten_zalo})...")
         lay.addWidget(self.txt_friend_greet)
 
-        self.chk_save_alias = QCheckBox("BẮT BUỘC: Lưu Tên Zalo + SĐT + Mã căn (Đặt tên gợi nhớ):")
+        self.chk_save_alias = QCheckBox("BẮT BUỘC: Lưu Tên Zalo + SĐT + Mã căn:")
         self.chk_save_alias.setStyleSheet("font-weight:700; color:#027A48;")
         self.chk_save_alias.setChecked(True)
         self.chk_save_alias.setEnabled(False)
@@ -836,7 +911,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.lbl_alias_preview)
 
         # Safety toggles
-        self.chk_background_mode = QCheckBox("🛡 Chạy ngầm cố định 1 Desktop (không chiếm chuột, không nhảy Desktop)")
+        self.chk_background_mode = QCheckBox("🛡 Chạy ngầm cố định 1 Desktop (không chiếm chuột)")
         self.chk_background_mode.setStyleSheet("color:#027A48; font-weight:600;")
         self.chk_background_mode.setToolTip(
             "Chạy độc lập trên Desktop riêng chứa Zalo + Tool: không di chuyển chuột, không bật cửa sổ, "
@@ -860,6 +935,18 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.chk_skip_friends)
         lay.addWidget(self.chk_dry_run)
         lay.addStretch()
+
+        for chk in (
+            self.chk_wait_midnight,
+            self.chk_enable_label,
+            self.chk_add_friend,
+            self.chk_save_alias,
+            self.chk_background_mode,
+            self.chk_skip_history,
+            self.chk_skip_friends,
+            self.chk_dry_run,
+        ):
+            chk.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
@@ -985,6 +1072,10 @@ class MainWindow(QMainWindow):
         self.cmb_alias_fmt.setCurrentText(ensure_phone_in_alias_template(s.alias_template))
 
         self.chk_background_mode.setChecked(s.background_mode)
+        self.chk_auto_report_my_docs.blockSignals(True)
+        self.chk_auto_report_my_docs.setChecked(getattr(s, "auto_report_my_documents", True))
+        self.chk_auto_report_my_docs.blockSignals(False)
+        self._update_auto_report_capsule_style(self.chk_auto_report_my_docs.isChecked())
         self.chk_skip_history.setChecked(s.skip_already_sent_history)
         self.chk_skip_friends.setChecked(s.skip_if_already_friend)
         self.chk_dry_run.setChecked(s.dry_run)
@@ -1012,6 +1103,7 @@ class MainWindow(QMainWindow):
         s.enable_save_alias = True
         s.alias_template = ensure_phone_in_alias_template(self.cmb_alias_fmt.currentText())
         s.background_mode = self.chk_background_mode.isChecked()
+        s.auto_report_my_documents = self.chk_auto_report_my_docs.isChecked()
         s.skip_already_sent_history = self.chk_skip_history.isChecked()
         s.skip_if_already_friend = self.chk_skip_friends.isChecked()
         s.dry_run = self.chk_dry_run.isChecked()
@@ -1131,13 +1223,15 @@ class MainWindow(QMainWindow):
         valid_cnt = sum(1 for c in self.customers if c.is_valid)
         invalid_cnt = len(self.customers) - valid_cnt
         unit_cnt = sum(1 for c in self.customers if (c.unit_code or "").strip())
+        verified_cnt = sum(1 for c in self.customers if c.extra.get("zalo_verified"))
         src_prefix = ""
         if self.campaign_state and self.campaign_state.source_name:
             src_prefix = f"[{self.campaign_state.source_name}] "
         unit_part = f" | 🏠 Mã căn: {unit_cnt}" if unit_cnt > 0 else ""
+        zalo_part = f" | 🟢 Có Zalo: {verified_cnt}" if verified_cnt > 0 else ""
         self.lbl_data_stats.setText(
             f"{src_prefix}Tổng: {len(self.customers)} khách | ✅ Hợp lệ VN: {valid_cnt} | "
-            f"❌ Sai SĐT: {invalid_cnt} | Đã lọc trùng: {self._dup_count}{unit_part}"
+            f"❌ Sai SĐT: {invalid_cnt} | Đã lọc trùng: {self._dup_count}{zalo_part}{unit_part}"
         )
 
     def _update_resume_banner(self) -> None:
@@ -1219,6 +1313,8 @@ class MainWindow(QMainWindow):
                 status_val = "Đã qua"
             elif i == next_idx and next_idx > 0:
                 status_val = "⏭ Chờ chạy tiếp"
+            elif c.extra.get("zalo_verified"):
+                status_val = "✅ Có Zalo"
             else:
                 status_val = "Hợp lệ"
 
@@ -1238,9 +1334,12 @@ class MainWindow(QMainWindow):
                 if not c.is_valid:
                     item.setBackground(QColor("#FEF3F2"))
                     item.setForeground(QColor("#B42318"))
-                elif "thành công" in st_low or "đã gửi" in st_low:
+                elif "thành công" in st_low or "đã gửi" in st_low or ("có zalo" in st_low and "không có zalo" not in st_low):
                     item.setBackground(QColor("#ECFDF3"))
                     item.setForeground(QColor("#027A48"))
+                elif "không có zalo" in st_low:
+                    item.setBackground(QColor("#FEF3F2"))
+                    item.setForeground(QColor("#B42318"))
                 elif "bỏ qua" in st_low or "chưa đăng ký" in st_low or "thất bại" in st_low:
                     item.setBackground(QColor("#FFFAEB"))
                     item.setForeground(QColor("#B54708"))
@@ -1522,11 +1621,11 @@ class MainWindow(QMainWindow):
             self._append_log("Đã lưu cấu hình hiệu chỉnh tọa độ UI Zalo.")
 
     def _on_open_update(self) -> None:
-        if self.worker and self.worker.isRunning():
+        if (self.worker and self.worker.isRunning()) or (self.exist_scan_thread and self.exist_scan_thread.isRunning()):
             QMessageBox.warning(
                 self,
-                "Đang chạy chiến dịch",
-                "Vui lòng bấm 'Dừng' chiến dịch hiện tại trước khi kiểm tra hoặc cập nhật Tool.",
+                "Đang chạy tiến trình",
+                "Vui lòng bấm 'Dừng' tiến trình hiện tại trước khi kiểm tra hoặc cập nhật Tool.",
             )
             return
         self._collect_settings_from_ui()
@@ -1565,10 +1664,226 @@ class MainWindow(QMainWindow):
             self._append_log("Đã xóa lịch sử SĐT đã gửi.")
 
     # ------------------------------------------------------------------
+    # Auto Report to Zalo 'My Documents' & High-Speed Zalo Data Existence Scanner
+    # ------------------------------------------------------------------
+    def _update_auto_report_capsule_style(self, enabled: bool) -> None:
+        if enabled:
+            self.report_capsule.setStyleSheet(
+                "QFrame { background-color: #ECFDF3; border: 1px solid #A6F4C5; border-radius: 12px; }"
+            )
+            self.chk_auto_report_my_docs.setStyleSheet(
+                "font-weight: 700; font-size: 11px; color: #027A48; background: transparent; border: none;"
+            )
+        else:
+            self.report_capsule.setStyleSheet(
+                "QFrame { background-color: #F2F4F7; border: 1px solid #D0D5DD; border-radius: 12px; }"
+            )
+            self.chk_auto_report_my_docs.setStyleSheet(
+                "font-weight: 600; font-size: 11px; color: #667085; background: transparent; border: none;"
+            )
+
+    def _on_auto_report_toggled(self, checked: bool) -> None:
+        self._update_auto_report_capsule_style(checked)
+        self.settings.auto_report_my_documents = bool(checked)
+        self.store.save_settings(self.settings)
+        state_txt = "BẬT (tự động báo cáo khi xong hoặc khi chạm giới hạn 00:00)" if checked else "TẮT"
+        self._append_log(f"📨 Báo cáo vào 'My Documents' trên Zalo: {state_txt}.")
+
+    def _on_send_my_docs_report_now(self) -> None:
+        if (
+            (self.worker and self.worker.isRunning())
+            or (self.exist_scan_thread and self.exist_scan_thread.isRunning())
+            or (self.scan_thread and self.scan_thread.isRunning())
+        ):
+            QMessageBox.information(
+                self,
+                "Đang chạy tiến trình",
+                "Đang có tiến trình thao tác trên Zalo — báo cáo sẽ tự gửi vào 'My Documents' khi hoàn tất hoặc chạm giới hạn 00:00.",
+            )
+            return
+        self._collect_settings_from_ui()
+        src_name = self.campaign_state.source_name if self.campaign_state else ""
+        next_idx = self.campaign_state.next_index if self.campaign_state else 0
+        lbl_used = self.settings.label_name.strip() if self.settings.enable_label else ""
+        report_msg = format_campaign_my_docs_report(
+            reason="Báo cáo kiểm tra thủ công từ Tool",
+            source_name=src_name,
+            total_customers=len(self.customers),
+            next_index=next_idx,
+            ok_count=self._ok_count,
+            blocked_count=len(self.store.load_blocked_strangers()),
+            not_found_or_err_count=self._fail_count,
+            skipped_count=0,
+            label_name=lbl_used,
+        )
+        self.btn_send_report_now.setEnabled(False)
+        self._append_log("📨 Đang gửi báo cáo vào 'My Documents' / 'Cloud của tôi' trên Zalo...")
+        self.scan_thread = ZaloScanThread(
+            "my_docs_report",
+            self.settings.zalo_exe_path,
+            self.settings.calibration,
+            background_mode=self.settings.background_mode,
+            payload_text=report_msg,
+        )
+        self.scan_thread.result_signal.connect(self._on_send_my_docs_done)
+        self.scan_thread.start()
+
+    def _on_send_my_docs_done(self, result, err: str) -> None:
+        self.btn_send_report_now.setEnabled(True)
+        if err or not result or not result[0]:
+            msg = err or (result[1] if isinstance(result, tuple) else "Không gửi được báo cáo.")
+            self._append_log(f"⚠️ Gửi báo cáo My Documents thất bại: {msg}")
+            QMessageBox.warning(self, "Báo cáo My Documents", f"Chưa gửi được báo cáo vào My Documents:\n{msg}")
+            return
+        ok_msg = result[1]
+        self._append_log(f"📨 {ok_msg}")
+        QMessageBox.information(self, "Báo cáo My Documents", f"✅ {ok_msg}!")
+
+    def _on_start_zalo_data_scan(self) -> None:
+        if (self.exist_scan_thread and self.exist_scan_thread.isRunning()) or (self.worker and self.worker.isRunning()):
+            return
+        if not self.customers:
+            QMessageBox.warning(
+                self,
+                "Chưa có Data",
+                "Vui lòng nhập file Excel/CSV/TXT hoặc dán danh sách khách hàng trước khi quét Data có Zalo!",
+            )
+            return
+
+        s = self._collect_settings_from_ui()
+        self.store.save_settings(s)
+
+        self.btn_scan_zalo_data.setEnabled(False)
+        self.btn_scan_zalo_data.setText("⏳ Đang quét Data Zalo...")
+        self.btn_stop_scan_zalo.setVisible(True)
+        self.btn_stop_scan_zalo.setEnabled(True)
+        self.btn_start.setEnabled(False)
+        self.btn_reset_cursor.setEnabled(False)
+        self.btn_skip_wait.setEnabled(True)
+        self.progress_bar.setValue(0)
+        self.lbl_countdown.setText("🔍 Đang quét toàn bộ data có Zalo (tốc độ cao nhất)...")
+
+        src_name = self.campaign_state.source_name if self.campaign_state else ""
+        self.exist_scan_thread = ZaloExistenceScanThread(
+            customers=list(self.customers),
+            settings=s,
+            store=self.store,
+            source_name=src_name,
+        )
+        self.exist_scan_thread.log_signal.connect(self._append_log)
+        self.exist_scan_thread.row_checked_signal.connect(self._on_zalo_scan_row_checked)
+        self.exist_scan_thread.progress_signal.connect(self._on_zalo_scan_progress)
+        self.exist_scan_thread.countdown_signal.connect(self._on_worker_countdown)
+        self.exist_scan_thread.finished_signal.connect(self._on_zalo_scan_finished)
+        self.exist_scan_thread.finished.connect(self._on_zalo_scan_thread_cleanup)
+        self.exist_scan_thread.start()
+
+    def _on_stop_zalo_data_scan(self) -> None:
+        if self.exist_scan_thread and self.exist_scan_thread.isRunning():
+            self.exist_scan_thread.stop()
+            self.btn_stop_scan_zalo.setEnabled(False)
+            self._append_log("Đang dừng quét Data có Zalo (giữ nguyên các số chưa quét)...")
+
+    def _on_zalo_scan_row_checked(
+        self,
+        row_idx: int,
+        status_text: str,
+        found: Optional[bool],
+        updated_cust: CustomerRecord,
+    ) -> None:
+        if 0 <= row_idx < len(self.customers):
+            self.customers[row_idx] = updated_cust
+        if 0 <= row_idx < self.tbl_customers.rowCount():
+            name_item = self.tbl_customers.item(row_idx, 1)
+            if name_item is not None and updated_cust.full_name:
+                name_item.setText(updated_cust.full_name)
+            g_item = self.tbl_customers.item(row_idx, 2)
+            if g_item is not None:
+                g_item.setText(format_gender_display(getattr(updated_cust, "gender", ""), updated_cust.salutation))
+            st_item = self.tbl_customers.item(row_idx, 7)
+            if st_item is not None:
+                st_item.setText(status_text)
+                if found is True:
+                    st_item.setBackground(QColor("#ECFDF3"))
+                    st_item.setForeground(QColor("#027A48"))
+                elif found is False:
+                    st_item.setBackground(QColor("#FEF3F2"))
+                    st_item.setForeground(QColor("#B42318"))
+
+    def _on_zalo_scan_progress(
+        self,
+        done: int,
+        total: int,
+        found_cnt: int,
+        not_found_cnt: int,
+        invalid_cnt: int,
+    ) -> None:
+        self.progress_bar.setMaximum(max(1, total))
+        self.progress_bar.setValue(done)
+        pct = int(done * 100 / max(1, total))
+        self.progress_bar.setFormat(
+            f"Quét Zalo: {done}/{total} ({pct}%) | Có Zalo: {found_cnt} | Loại: {not_found_cnt + invalid_cnt}"
+        )
+        self.lbl_kpi.setText(f"Có Zalo: {found_cnt} | Loại: {not_found_cnt + invalid_cnt}")
+
+    def _on_zalo_scan_finished(self, result: ZaloScanResult) -> None:
+        self.btn_scan_zalo_data.setEnabled(True)
+        self.btn_scan_zalo_data.setText("🔍 Quét Data có Zalo (Lọc siêu tốc)")
+        self.btn_stop_scan_zalo.setVisible(False)
+        self.btn_start.setEnabled(True)
+        self.btn_skip_wait.setEnabled(False)
+        self.lbl_countdown.setText("Trạng thái: Đã quét xong Data Zalo")
+
+        if not result.dry_run:
+            old_next = self.campaign_state.next_index if self.campaign_state else 0
+            src_name = self.campaign_state.source_name if self.campaign_state else ""
+            src_path = self.campaign_state.source_path if self.campaign_state else ""
+            new_next = sum(1 for orig_i in result.kept_original_indices if orig_i < old_next)
+            self._set_customers(
+                result.kept_customers,
+                dup_count=self._dup_count + result.duplicate_removed_count,
+                source_name=src_name,
+                source_path=src_path,
+                preserve_if_same=False,
+            )
+            if self.campaign_state is not None and new_next > 0 and new_next < len(self.customers):
+                self.campaign_state.next_index = new_next
+                self.store.save_checkpoint(self.campaign_state)
+                self._populate_customer_table()
+                self._update_resume_banner()
+                self.tbl_customers.selectRow(new_next)
+                self.tbl_customers.scrollToItem(self.tbl_customers.item(new_next, 0))
+        else:
+            self._update_data_stats()
+            self._update_resume_banner()
+
+        on_cur_desktop = None
+        if self.settings.background_mode:
+            try:
+                on_cur_desktop = is_window_on_current_virtual_desktop(int(self.winId()))
+            except Exception:
+                on_cur_desktop = None
+        if on_cur_desktop is False:
+            self._append_log(f"✅ {result.summary}")
+        else:
+            dry_note = "\n\n(Chế độ Giả lập: chưa xóa dữ liệu gốc của bạn)" if result.dry_run else ""
+            QMessageBox.information(self, "Hoàn tất Quét Data có Zalo", f"{result.summary}{dry_note}")
+
+    def _on_zalo_scan_thread_cleanup(self) -> None:
+        if not self.btn_scan_zalo_data.isEnabled():
+            self.btn_scan_zalo_data.setEnabled(True)
+            self.btn_scan_zalo_data.setText("🔍 Quét Data có Zalo (Lọc siêu tốc)")
+            self.btn_stop_scan_zalo.setVisible(False)
+            if not (self.worker and self.worker.isRunning()):
+                self.btn_start.setEnabled(True)
+                self.btn_skip_wait.setEnabled(False)
+            self._update_resume_banner()
+
+    # ------------------------------------------------------------------
     # Campaign Execution
     # ------------------------------------------------------------------
     def _on_start_campaign(self) -> None:
-        if self.worker and self.worker.isRunning():
+        if (self.worker and self.worker.isRunning()) or (self.exist_scan_thread and self.exist_scan_thread.isRunning()):
             return
         if not self.customers:
             QMessageBox.warning(self, "Chưa có Data", "Vui lòng nhập file khách hàng hoặc nạp Data mẫu trước!")
@@ -1625,6 +1940,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.setText("⏸ Tạm dừng")
 
         self.btn_start.setEnabled(False)
+        self.btn_scan_zalo_data.setEnabled(False)
         self.btn_reset_cursor.setEnabled(False)
         self.btn_pause.setEnabled(True)
         self.btn_skip_wait.setEnabled(True)
@@ -1657,6 +1973,7 @@ class MainWindow(QMainWindow):
         """Safety fallback to restore buttons if worker finishes unexpectedly."""
         if not self.btn_start.isEnabled():
             self.btn_start.setEnabled(True)
+            self.btn_scan_zalo_data.setEnabled(True)
             self.btn_pause.setEnabled(False)
             self.btn_skip_wait.setEnabled(False)
             self.btn_stop.setEnabled(False)
@@ -1671,9 +1988,12 @@ class MainWindow(QMainWindow):
         self._append_log("Đã tạm dừng chiến dịch." if self._is_paused else "Tiếp tục chiến dịch...")
 
     def _on_skip_wait(self) -> None:
-        if self.worker:
+        if self.worker and self.worker.isRunning():
             self.worker.skip_wait()
             self._append_log("Bỏ qua thời gian chờ — gửi khách tiếp theo ngay.")
+        elif self.exist_scan_thread and self.exist_scan_thread.isRunning():
+            self.exist_scan_thread.skip_wait()
+            self._append_log("Bỏ qua thời gian chờ — tiếp tục quét data Zalo ngay.")
 
     def _on_stop_campaign(self) -> None:
         if self.worker:
@@ -1757,6 +2077,7 @@ class MainWindow(QMainWindow):
 
     def _on_worker_finished(self, summary: str, rows: list) -> None:
         self.btn_start.setEnabled(True)
+        self.btn_scan_zalo_data.setEnabled(True)
         self.btn_pause.setEnabled(False)
         self.btn_skip_wait.setEnabled(False)
         self.btn_stop.setEnabled(False)
@@ -1896,14 +2217,20 @@ class MainWindow(QMainWindow):
         self.txt_log.appendPlainText(f"[{stamp}] {msg}")
 
     def closeEvent(self, event) -> None:
-        if self.worker and self.worker.isRunning():
+        running_worker = bool(self.worker and self.worker.isRunning())
+        running_scan = bool(self.exist_scan_thread and self.exist_scan_thread.isRunning())
+        if running_worker or running_scan:
             ans = QMessageBox.question(
-                self, "Đang chạy chiến dịch", "Tool đang chạy gửi tin. Bạn có muốn dừng và thoát không?"
+                self, "Đang chạy tiến trình", "Tool đang thao tác trên Zalo. Bạn có muốn dừng và thoát không?"
             )
             if ans != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            self.worker.stop()
-            self.worker.wait(2500)
+            if running_worker:
+                self.worker.stop()
+                self.worker.wait(2500)
+            if running_scan:
+                self.exist_scan_thread.stop()
+                self.exist_scan_thread.wait(2500)
         self.store.save_settings(self._collect_settings_from_ui())
         super().closeEvent(event)

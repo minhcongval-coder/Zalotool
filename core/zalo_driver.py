@@ -265,6 +265,13 @@ class ZaloDriver:
         "group board",
         "add member",
     )
+    MY_DOCUMENTS_TITLES = (
+        "my documents",
+        "cloud của tôi",
+        "my cloud",
+        "truyền file",
+        "file transfer",
+    )
     SYSTEM_CHAT_MARKERS = (
         "cloud của tôi",
         "my cloud",
@@ -317,6 +324,7 @@ class ZaloDriver:
     ADD_FRIEND_GLYPH = "\uec88"  # outline-add-new-contact-2 (btn_Main_AddFrd)
     SEND_BTN_GLYPH = "\ued1f"    # Sent-msg_24_Line (send-msg-btn)
     CLOSE_PREVIEW_GLYPHS = ("\uea9f", "\ueaa1", "\uea9e", "\ueaa0")  # Close_24_Line, fa-close, close_18, close_24
+    MODAL_BACK_GLYPHS = ("\ueab6", "\ueab7", "\uea7a", "\uea7b", "\uec4a", "\ue993", "\ueb07")
     VN_TEXT_PHONE_RE = re.compile(r"(?<!\d)(?:\+?84|0)[\s.\-]*\d{2,3}[\s.\-]*\d{3}[\s.\-]*\d{3,4}(?!\d)")
     # Zalo 26.x edit/pencil icon font glyphs (Edit_1_24_Line=\ueaee, icon-outline-edit=\uebc4, etc.)
     EDIT_ALIAS_GLYPHS = (
@@ -442,6 +450,7 @@ class ZaloDriver:
         self._hwnd: int = 0
         self._win_ctrl: Optional[uia.WindowControl] = None
         self._dpi: float = 1.0
+        self._last_lookup_had_not_found_toast: bool = False
 
     def _check_abort(self) -> None:
         if self.stop_check():
@@ -1158,29 +1167,32 @@ class ZaloDriver:
         edit_snap: Optional[UIElementSnapshot],
         text: str,
         fallback_pt: Optional[Tuple[int, int]] = None,
+        fast: bool = False,
     ) -> None:
         """Clear and enter text into a single-line input (phone, alias, greeting) silently without popping window or moving mouse."""
+        focus_wait = 0.06 if fast else 0.14
+        type_wait = 0.06 if fast else 0.14
         if not self._use_bg_win32():
             if edit_snap is not None:
                 self._click_snapshot(edit_snap)
-                self._sleep(0.14)
+                self._sleep(focus_wait)
             elif fallback_pt is not None:
                 click_at(*fallback_pt)
-                self._sleep(0.14)
+                self._sleep(focus_wait)
             send_hotkey(VK_CONTROL, VK_A)
-            time.sleep(0.06)
+            time.sleep(0.04 if fast else 0.06)
             press_key(VK_BACK)
-            time.sleep(0.08)
+            time.sleep(0.04 if fast else 0.08)
             paste_text(text)
             return
 
         # 100% Silent background path: focus purely via PostMessage click (NEVER UIA SetFocus — SetFocus switches Virtual Desktops!)
         if edit_snap is not None:
             bg_click_at(self._hwnd, *edit_snap.center)
-            self._sleep(0.14)
+            self._sleep(focus_wait)
         elif fallback_pt is not None:
             bg_click_at(self._hwnd, *fallback_pt)
-            self._sleep(0.14)
+            self._sleep(focus_wait)
 
         # Clear existing text cleanly via ValuePattern + End + Backspace
         existing = self._read_edit_value(edit_snap.control) if edit_snap is not None else None
@@ -1196,11 +1208,11 @@ class ZaloDriver:
             bg_press_key(self._hwnd, VK_END)
             for _ in range(min(clear_n + 2, 48)):
                 bg_press_key(self._hwnd, VK_BACK)
-            time.sleep(0.04)
+            time.sleep(0.02 if fast else 0.04)
 
         # Type directly into Zalo via WM_CHAR (zero clipboard, zero mouse, zero window pop!)
         bg_type_text(self._hwnd, text)
-        self._sleep(0.14)
+        self._sleep(type_wait)
 
         # Self-verification: if Chromium didn't accept WM_CHAR, sync via ValuePattern or silent bg Ctrl+V (ZERO window pop!)
         if edit_snap is not None and edit_snap.control is not None:
@@ -1830,6 +1842,177 @@ class ZaloDriver:
                         reason="Tìm thấy tài khoản Zalo",
                     )
 
+        self._clear_modals()
+        self._clear_modals()
+        return LookupResult(found=False, reason="Không tìm thấy SĐT trên Zalo (hết thời gian chờ)")
+
+    def _has_not_found_toast(self) -> bool:
+        """Return True if a previous 'SĐT chưa đăng ký / không tìm thấy' floating toast is still on screen."""
+        try:
+            texts = self._collect_texts(max_nodes=320, skip_aids=self.SKIP_BLOAT_AIDS)
+        except Exception:
+            return False
+        joined = " | ".join(texts).lower()
+        return any(mk in joined for mk in self.NOT_FOUND_MARKERS)
+
+    def _return_from_profile_to_add_friend(self, profile_snaps: List[UIElementSnapshot]) -> bool:
+        """Click the Back arrow ('←') in 'Thông tin tài khoản' to jump straight back to 'Thêm bạn' in ~0.15s."""
+        back_snap = self._find_in_snaps(
+            profile_snaps,
+            ("quay lại", "back") + self.MODAL_BACK_GLYPHS,
+            exact_first=True,
+        )
+        if back_snap is None:
+            # Geometric locate: Back button sits immediately to the left of 'Thông tin tài khoản' header text
+            hdr = self._find_in_snaps(profile_snaps, ("thông tin tài khoản", "profile"))
+            if hdr is not None:
+                tol_y = int(22 * self._dpi)
+                left_cands = [
+                    s for s in profile_snaps
+                    if s is not hdr
+                    and abs(s.center[1] - hdr.center[1]) <= tol_y
+                    and s.rect[2] <= hdr.rect[0] + int(8 * self._dpi)
+                    and 8 <= s.width <= int(54 * self._dpi)
+                    and 8 <= s.height <= int(54 * self._dpi)
+                ]
+                if left_cands:
+                    left_cands.sort(key=lambda s: abs(s.rect[2] - hdr.rect[0]))
+                    back_snap = left_cands[0]
+
+        if back_snap is not None:
+            self._click_snapshot(back_snap)
+            if self._wait_until(self._is_add_friend_modal_open, 0.55, 0.08):
+                return True
+        return False
+
+    def lookup_phone_fast(self, phone: str, keep_modal_open: bool = True) -> LookupResult:
+        """High-speed Zalo phone existence check keeping 'Thêm bạn' modal open across consecutive lookups.
+
+        Safety invariants:
+        - Never misreads a previous phone's fading NOT_FOUND toast (waits for toast clear before clicking Search).
+        - Never misreads a previous phone's Profile Card (guarantees 'Thêm bạn' modal is active before searching).
+        - Immediately detects Zalo hourly/daily search limits (raising ZaloRateLimitError with exact limit_kind).
+        - Captures real Zalo display_name + gender ('Nam'/'Nữ') + is_friend on every found account.
+        """
+        self.ensure_zalo_ready()
+        self._check_abort()
+
+        # Reuse already-open 'Thêm bạn' modal to eliminate ~1.2s modal-reopen overhead per phone!
+        if not self._is_add_friend_modal_open():
+            self._open_add_friend_modal()
+
+        modal_snaps = self._scan_modal(max_nodes=700, max_depth=24)
+        phone_edit = (
+            self._find_in_snaps(
+                modal_snaps,
+                ("số điện thoại", "nhập số điện thoại"),
+                control_types=("EditControl",),
+                exact_first=False,
+            )
+            or self._find_in_snaps(
+                modal_snaps,
+                ("",),
+                control_types=("EditControl",),
+                exact_first=False,
+            )
+        )
+        l, t, r, b = self._window_rect()
+        fallback_input_pt = ((l + r) // 2, (t + b) // 2 - int(110 * self._dpi))
+        self._fill_input_text(phone_edit, phone, fallback_pt=fallback_input_pt, fast=True)
+
+        # Overlap typing with previous NOT_FOUND toast fade-out so Phone #2 never trips on Phone #1's stale toast!
+        if self._last_lookup_had_not_found_toast:
+            self._wait_until(lambda: not self._has_not_found_toast(), 2.8, 0.10)
+            self._last_lookup_had_not_found_toast = False
+
+        search_btn = self._find_exact_in_snaps(
+            modal_snaps,
+            ("tìm kiếm", "search"),
+            control_types=("ButtonControl", "TextControl"),
+        )
+        if search_btn is not None:
+            self._click_snapshot(search_btn)
+        else:
+            self._press_zalo_key(VK_RETURN)
+
+        # Ultra-responsive 0.10s polling up to 4.5s
+        deadline = time.monotonic() + 4.5
+        while time.monotonic() < deadline:
+            self._sleep(0.10)
+            cur_snaps = self._scan_modal(max_nodes=900, max_depth=26)
+            modal_texts = [s.name for s in cur_snaps if s.name]
+            try:
+                toast_texts = self._collect_texts(max_nodes=350, skip_aids=self.SKIP_BLOAT_AIDS)
+            except Exception:
+                toast_texts = []
+            combined_joined = " | ".join(modal_texts + toast_texts).lower()
+
+            # Priority 1: Hourly/daily phone-search limit
+            for marker in self.LOOKUP_LIMIT_MARKERS:
+                if marker in combined_joined:
+                    limit_kind = self._classify_lookup_limit_kind(combined_joined)
+                    self._last_lookup_had_not_found_toast = False
+                    self._clear_modals()
+                    self._clear_modals()
+                    if limit_kind == "daily_search":
+                        raise ZaloRateLimitError(
+                            "Zalo thông báo đã đạt giới hạn tìm kiếm SĐT trong ngày (reset lúc 00:00 ngày sau)!",
+                            limit_kind="daily_search",
+                        )
+                    raise ZaloRateLimitError(
+                        "Zalo thông báo đã đạt giới hạn tìm kiếm SĐT trong 1 giờ!",
+                        limit_kind="hourly_search",
+                    )
+
+            # Priority 2: Confirmed Profile Card ('Thông tin tài khoản' + exact 'Nhắn tin')
+            if self._is_profile_card_snaps(cur_snaps):
+                msg_btn = self._find_exact_in_snaps(cur_snaps, ("nhắn tin", "chat"))
+                if msg_btn is not None:
+                    modal_joined = " | ".join(modal_texts).lower()
+                    has_add = self._find_exact_in_snaps(cur_snaps, ("kết bạn", "gửi kết bạn", "add friend")) is not None
+                    has_call = self._find_exact_in_snaps(cur_snaps, ("gọi điện", "call")) is not None
+                    has_accept = self._find_exact_in_snaps(cur_snaps, ("đồng ý", "chấp nhận")) is not None
+                    pending = any(
+                        k in modal_joined
+                        for k in ("thu hồi lời mời", "hủy kết bạn", "đã gửi yêu cầu", "đã gửi lời mời")
+                    )
+                    is_friend = has_call and not has_add and not has_accept and not pending
+
+                    name_snap = self._find_profile_name_snapshot(cur_snaps)
+                    display_name = (
+                        _strip_pua(name_snap.name)
+                        if name_snap is not None
+                        else self._extract_profile_display_name(modal_texts)
+                    )
+                    profile_gender = self._extract_profile_gender(cur_snaps, modal_texts)
+                    self._last_lookup_had_not_found_toast = False
+
+                    if keep_modal_open:
+                        if not self._return_from_profile_to_add_friend(cur_snaps):
+                            self._clear_modals()
+                    else:
+                        self._clear_modals()
+
+                    return LookupResult(
+                        found=True,
+                        display_name=display_name,
+                        gender=profile_gender,
+                        is_friend=is_friend,
+                        request_pending=pending,
+                        incoming_request=has_accept,
+                        reason="Tìm thấy tài khoản Zalo",
+                    )
+
+            # Priority 3: Not registered / privacy search blocked
+            for marker in self.NOT_FOUND_MARKERS:
+                if marker in combined_joined:
+                    self._last_lookup_had_not_found_toast = True
+                    if not keep_modal_open:
+                        self._clear_modals()
+                        self._clear_modals()
+                    return LookupResult(found=False, reason="SĐT chưa đăng ký Zalo hoặc chặn tìm kiếm")
+
+        self._last_lookup_had_not_found_toast = False
         self._clear_modals()
         self._clear_modals()
         return LookupResult(found=False, reason="Không tìm thấy SĐT trên Zalo (hết thời gian chờ)")
@@ -4110,3 +4293,180 @@ class ZaloDriver:
             return True
         has_edit = any(s.control_type == "EditControl" for s in snaps)
         return has_edit and ("xác nhận" in texts)
+
+    # ------------------------------------------------------------------
+    # Dedicated Self-Report Channel: Send Campaign/Scan Report to 'My Documents' / 'Cloud của tôi'
+    # ------------------------------------------------------------------
+    @classmethod
+    def _is_my_documents_title(cls, title: str) -> bool:
+        low = _norm_vi(_strip_pua(title))
+        if not low:
+            return False
+        return any(low == t or low.startswith(t + " ") for t in cls.MY_DOCUMENTS_TITLES)
+
+    def _verify_my_documents_header(self, header_snaps: List[UIElementSnapshot]) -> Tuple[bool, str]:
+        """Strictly verify active #header belongs ONLY to 'My Documents' / 'Cloud của tôi' (NEVER a group/customer chat)."""
+        if not header_snaps:
+            return False, ""
+        for s in header_snaps:
+            aid_low = (s.automation_id or "").lower()
+            if aid_low in self.GROUP_CHAT_EXACT_AIDS:
+                return False, ""
+            clean = _strip_pua(s.name)
+            low = _norm_vi(clean)
+            if not low or low.startswith("tạo nhóm"):
+                continue
+            if self.GROUP_CHAT_MEMBER_RE.search(low) or any(mk in low for mk in self.GROUP_CHAT_MARKERS):
+                return False, ""
+        title = self._extract_active_chat_title(header_snaps)
+        if self._is_my_documents_title(title):
+            return True, title
+        for s in header_snaps:
+            clean = _strip_pua(s.name)
+            if self._is_my_documents_title(clean):
+                return True, clean
+        return False, title
+
+    def _find_my_documents_in_snaps(
+        self,
+        snaps: List[UIElementSnapshot],
+        exclude_edit: bool = True,
+    ) -> Optional[UIElementSnapshot]:
+        for s in snaps:
+            if exclude_edit and s.control_type == "EditControl":
+                continue
+            if s.automation_id == "contact-search-input":
+                continue
+            if self._is_my_documents_title(s.name):
+                return s
+        return None
+
+    def _open_my_documents_chat(self) -> Tuple[bool, str]:
+        """Open user's own 'My Documents' / 'Cloud của tôi' chat without using phone-search quota."""
+        l, t, r, b = self.ensure_zalo_ready()
+        self._clear_modals()
+        self._close_in_chat_search()
+
+        # Check 0: Already open on My Documents / Cloud của tôi?
+        ok, active_title = self._verify_my_documents_header(self._scan_active_chat_header())
+        if ok:
+            return True, active_title
+
+        def _is_opened() -> bool:
+            matched, _ = self._verify_my_documents_header(self._scan_active_chat_header())
+            return matched
+
+        # Strategy 1A: Leftmost blue navigation rail Cloud icon ('Cloud của tôi' / 'My Documents')
+        rail_reg = (l, t + int(60 * self._dpi), l + int(76 * self._dpi), b - int(35 * self._dpi))
+        rail_snaps = self._scan_ui(max_nodes=250, max_depth=16, region=rail_reg)
+        rail_btn = self._find_my_documents_in_snaps(rail_snaps)
+        if rail_btn is not None:
+            self._click_snapshot(rail_btn)
+            if self._wait_until(_is_opened, 0.85, 0.12):
+                _, active_title = self._verify_my_documents_header(self._scan_active_chat_header())
+                return True, active_title
+
+        # Strategy 1B: Visible 'My Documents' / 'Cloud của tôi' conversation row in #conversationListId
+        conv_snaps: List[UIElementSnapshot] = []
+        if self._win_ctrl is not None:
+            conv_list = self._find_control_bfs(
+                ("conversationListId", "conversationList"),
+                max_nodes=2500,
+                max_depth=24,
+                skip_aids=("messageView",),
+            )
+            if conv_list is not None and conv_list.control is not None:
+                conv_reg = (l + int(55 * self._dpi), t + int(95 * self._dpi), l + int(440 * self._dpi), b - int(10 * self._dpi))
+                conv_snaps = self._scan_from_control(conv_list.control, max_nodes=450, max_depth=18, region=conv_reg)
+        else:
+            conv_reg = (l + int(55 * self._dpi), t + int(95 * self._dpi), l + int(440 * self._dpi), b - int(10 * self._dpi))
+            conv_snaps = self._scan_ui(max_nodes=450, max_depth=18, region=conv_reg)
+
+        row_item = self._find_my_documents_in_snaps(conv_snaps)
+        if row_item is not None:
+            self._click_snapshot(row_item)
+            if not self._wait_until(_is_opened, 0.85, 0.12) and self._use_bg_win32():
+                bg_click_at(self._hwnd, *row_item.center, button="left", activate=True)
+                self._wait_until(_is_opened, 0.85, 0.12)
+            ok, active_title = self._verify_my_documents_header(self._scan_active_chat_header())
+            if ok:
+                return True, active_title
+
+        # Strategy 2: Local sidebar search (#contact-search-input) — ZERO phone lookup quota used!
+        search_box = self._find_by_automation_id("contact-search-input", max_depth=24)
+        if search_box is None:
+            top_left = (l + int(50 * self._dpi), t, l + int(420 * self._dpi), t + int(110 * self._dpi))
+            search_box = self._find_best_control(
+                ("tìm kiếm", "search"),
+                control_types=("EditControl",),
+                region=top_left,
+                max_nodes=350,
+            )
+
+        if search_box is not None:
+            sidebar_reg = (l + int(55 * self._dpi), t + int(85 * self._dpi), l + int(440 * self._dpi), b - int(20 * self._dpi))
+            for query in ("My Documents", "Cloud của tôi"):
+                self._check_abort()
+                self._fill_input_text(search_box, query, fast=True)
+                self._sleep(0.45)
+
+                if self._win_ctrl is not None:
+                    res_snaps = self._scan_elements(
+                        max_nodes=550,
+                        max_depth=20,
+                        region=sidebar_reg,
+                        skip_aids=("messageView",),
+                    )
+                else:
+                    res_snaps = self._scan_ui(max_nodes=550, max_depth=20, region=sidebar_reg)
+
+                found_item = self._find_my_documents_in_snaps(res_snaps)
+                if found_item is not None:
+                    self._click_snapshot(found_item)
+                    if not self._wait_until(_is_opened, 0.90, 0.12) and self._use_bg_win32():
+                        bg_click_at(self._hwnd, *found_item.center, button="left", activate=True)
+                        self._wait_until(_is_opened, 0.90, 0.12)
+                    ok, active_title = self._verify_my_documents_header(self._scan_active_chat_header())
+                    if ok:
+                        # Close search bar cleanly if 'Đóng' is still visible
+                        close_srch = self._find_best_control(
+                            ("đóng", "close"),
+                            region=(l + int(220 * self._dpi), t, l + int(450 * self._dpi), t + int(110 * self._dpi)),
+                            max_nodes=250,
+                        )
+                        if close_srch is not None:
+                            self._click_snapshot(close_srch)
+                            self._sleep(0.15)
+                        return True, active_title
+
+            # Cleanly exit search mode if not found
+            self._press_zalo_key(VK_ESCAPE)
+            self._sleep(0.15)
+
+        return False, ""
+
+    def send_report_to_my_documents(self, report_text: str) -> Tuple[bool, str]:
+        """Send a campaign/scan summary report strictly into the logged-in Zalo account's 'My Documents' / 'Cloud của tôi'."""
+        msg = (report_text or "").strip()
+        if not msg:
+            return False, "Nội dung báo cáo trống."
+
+        opened, active_title = self._open_my_documents_chat()
+        if not opened:
+            return False, "Không mở được hội thoại 'My Documents' / 'Cloud của tôi' trên Zalo đang chạy."
+
+        # Double-verify #header right before pasting/sending so it is IMPOSSIBLE to send a report into any group or customer chat!
+        hdr_ok, verified_title = self._verify_my_documents_header(self._scan_active_chat_header())
+        if not hdr_ok:
+            return False, (
+                f"An toàn: Hội thoại đang mở ('{verified_title}') không phải 'My Documents' / 'Cloud của tôi' — đã hủy gửi báo cáo!"
+            )
+
+        self._clear_stale_image_tray()
+        self._focus_chat_composer()
+        self._sleep(0.10)
+        self._paste_into_chat_composer_text(msg)
+        self._sleep(0.15)
+        self._send_composer_and_verify(expect_tray_clear=False)
+        target_label = verified_title or active_title or "My Documents"
+        return True, f"Đã gửi báo cáo vào '{target_label}' trên Zalo"
