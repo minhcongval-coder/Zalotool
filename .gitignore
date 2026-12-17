@@ -1,0 +1,22 @@
+# Dữ liệu cá nhân, danh sách khách hàng, lịch sử & báo cáo — TUYỆT ĐỐI KHÔNG ĐẨY LÊN GITHUB
+data/
+reports/
+
+# Môi trường ảo & cache Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Các file dữ liệu nhạy cảm / file nén / bản sao lưu
+*.xlsx
+*.xls
+*.csv
+*.vcf
+*.log
+*.rar
+*.zip
+.env
+_backup_*/
