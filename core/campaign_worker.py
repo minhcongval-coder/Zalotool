@@ -1051,7 +1051,8 @@ class CampaignRunner:
                     try:
                         reports_dir = self.store.data_dir.parent / "reports"
                         reports_dir.mkdir(parents=True, exist_ok=True)
-                        (reports_dir / "worker_error.log").write_text(err_trace, encoding="utf-8")
+                        with (reports_dir / "worker_error.log").open("a", encoding="utf-8") as ef:
+                            ef.write(f"\n=== [{now_str}] ===\n{err_trace}\n")
                     except Exception:
                         pass
                     res_row = SendResultRow(
@@ -1224,7 +1225,8 @@ class CampaignWorkerThread(QThread):
                 try:
                     reports_dir = self.runner.store.data_dir.parent / "reports"
                     reports_dir.mkdir(parents=True, exist_ok=True)
-                    (reports_dir / "worker_error.log").write_text(err_trace, encoding="utf-8")
+                    with (reports_dir / "worker_error.log").open("a", encoding="utf-8") as ef:
+                        ef.write(f"\n=== [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ===\n{err_trace}\n")
                 except Exception:
                     pass
                 self.log_signal.emit(f"!!! Lỗi luồng chạy ({type(exc).__name__}): {exc}")
@@ -1460,7 +1462,7 @@ class ZaloExistenceScanner:
             to_check_indices.append(idx)
 
         done_cnt = found_cnt + not_found_cnt + invalid_cnt + dup_cnt
-        self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt)
+        self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt + dup_cnt)
         mode_tag = "GIẢ LẬP" if self.settings.dry_run else "SIÊU TỐC TRÊN ZALO PC"
         self.on_log(
             f"=== 🔍 QUÉT DATA TỒN TẠI ZALO ({mode_tag}): Tổng {total} dòng | "
@@ -1546,7 +1548,7 @@ class ZaloExistenceScanner:
                         not_found_cnt += 1
                         self.on_row_checked(idx, "❌ Không có Zalo (Giả lập)", False, cust)
                     done_cnt += 1
-                    self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt)
+                    self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt + dup_cnt)
                     q_pos += 1
                     continue
 
@@ -1605,7 +1607,7 @@ class ZaloExistenceScanner:
                         dirty_cache_count = 0
 
                     done_cnt += 1
-                    self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt)
+                    self.on_progress(done_cnt, total, found_cnt, not_found_cnt, invalid_cnt + dup_cnt)
                     q_pos += 1
 
                     # Optional hourly quota pacing when enabled (keeps account safe during multi-thousand scans)

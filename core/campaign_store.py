@@ -7,6 +7,9 @@ import json
 import os
 import random
 import re
+import threading
+import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -24,20 +27,23 @@ def list_images_in_folder(folder_path: str | Path) -> List[Path]:
     raw = str(folder_path or "").strip()
     if not raw:
         return []
-    p = Path(raw)
-    if not p.exists():
+    try:
+        p = Path(raw)
+        if not p.exists():
+            return []
+        if p.is_file():
+            return [p] if p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS else []
+        if not p.is_dir():
+            return []
+        files = [
+            item for item in p.iterdir()
+            if item.is_file()
+            and not item.name.startswith(".")
+            and item.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+        ]
+        return sorted(files, key=lambda item: item.name.lower())
+    except OSError:
         return []
-    if p.is_file():
-        return [p] if p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS else []
-    if not p.is_dir():
-        return []
-    files = [
-        item for item in p.iterdir()
-        if item.is_file()
-        and not item.name.startswith(".")
-        and item.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
-    ]
-    return sorted(files, key=lambda item: item.name.lower())
 
 
 def select_images_from_folder(
@@ -177,6 +183,68 @@ DEFAULT_TEMPLATES = [
     },
 ]
 
+DEFAULT_TEMPLATE_NAMES: Tuple[str, ...] = tuple(t["name"] for t in DEFAULT_TEMPLATES)
+_DEFAULT_TEMPLATE_NAME_SET = {
+    unicodedata.normalize("NFC", name).strip().lower() for name in DEFAULT_TEMPLATE_NAMES
+}
+
+
+def is_default_template_name(name: str) -> bool:
+    """Return True if name matches any of the 3 protected initial default templates."""
+    return unicodedata.normalize("NFC", str(name or "")).strip().lower() in _DEFAULT_TEMPLATE_NAME_SET
+
+
+def is_default_template(template: Optional[Dict[str, object]]) -> bool:
+    """Return True if template dict is one of the 3 protected initial default templates."""
+    if not isinstance(template, dict):
+        return False
+    if template.get("is_default") is True:
+        return True
+    return is_default_template_name(str(template.get("name") or ""))
+
+
+def ensure_default_templates(templates: Optional[List[Dict[str, str]]]) -> List[Dict[str, str]]:
+    """Guarantee the 3 initial default templates always stay intact at indices 0..2,
+    followed by user-saved custom templates in their original order."""
+    raw_list = [dict(t) for t in (templates or []) if isinstance(t, dict) and str(t.get("name") or "").strip()]
+
+    existing_defaults: Dict[str, Dict[str, str]] = {}
+    custom: List[Dict[str, str]] = []
+    seen_custom = set()
+
+    for item in raw_list:
+        name = unicodedata.normalize("NFC", str(item.get("name") or "")).strip()
+        low = name.lower()
+        if low in _DEFAULT_TEMPLATE_NAME_SET:
+            if low not in existing_defaults:
+                existing_defaults[low] = {
+                    "name": name,
+                    "content": str(item.get("content") or ""),
+                    "friend_greeting": str(item.get("friend_greeting") or ""),
+                }
+        else:
+            if low in seen_custom:
+                continue
+            seen_custom.add(low)
+            cleaned: Dict[str, str] = {
+                "name": name,
+                "content": str(item.get("content") or ""),
+                "friend_greeting": str(item.get("friend_greeting") or ""),
+            }
+            if "image_folder" in item:
+                cleaned["image_folder"] = str(item.get("image_folder") or "").strip()
+            custom.append(cleaned)
+
+    defaults_out: List[Dict[str, str]] = []
+    for base_tpl in DEFAULT_TEMPLATES:
+        low = base_tpl["name"].strip().lower()
+        if low in existing_defaults:
+            defaults_out.append(existing_defaults[low])
+        else:
+            defaults_out.append(dict(base_tpl))
+
+    return defaults_out + custom
+
 
 def ensure_phone_in_alias_template(template: str) -> str:
     """Guarantee alias template always saves BOTH customer name and phone number while preserving user order (incl. {ma_can})."""
@@ -256,12 +324,26 @@ def format_zalo_alias(
 
 
 def _write_json_atomic(path: Path, payload: object) -> None:
-    """Write JSON atomically via temp file + os.replace to prevent corruption on crash/power loss."""
+    """Write JSON atomically via temp file + os.replace with retry for transient Windows file locks."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    last_exc: Optional[Exception] = None
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.03 * (attempt + 1))
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except Exception:
+        pass
+    if last_exc is not None:
+        raise last_exc
 
 
 @dataclass
@@ -333,6 +415,7 @@ class CampaignSettings:
     auto_report_my_documents: bool = True  # Tự động gửi báo cáo vào 'My Documents' / 'Cloud của tôi' khi xong hoặc chạm giới hạn 00:00
     dry_run: bool = False
     image_folder: str = ""
+    selected_template_name: str = ""
     default_salutation: str = "Anh/Chị"
     zalo_exe_path: str = field(default_factory=detect_zalo_exe_path)
     calibration: Dict[str, List[float]] = field(default_factory=dict)
@@ -368,19 +451,30 @@ class DataStore:
             valid_fields = {k: v for k, v in raw.items() if k in CampaignSettings.__dataclass_fields__}
             # Migrate legacy single-file image_path -> parent image_folder automatically
             if not valid_fields.get("image_folder") and raw.get("image_path"):
-                legacy = Path(str(raw["image_path"]))
-                if legacy.is_dir():
-                    valid_fields["image_folder"] = str(legacy)
-                elif legacy.parent.is_dir():
-                    valid_fields["image_folder"] = str(legacy.parent)
+                try:
+                    legacy = Path(str(raw["image_path"]))
+                    if legacy.is_dir():
+                        valid_fields["image_folder"] = str(legacy)
+                    elif legacy.parent.is_dir():
+                        valid_fields["image_folder"] = str(legacy.parent)
+                except OSError:
+                    pass
             s = CampaignSettings(**valid_fields)
             # Mandatory: saving Customer Name + Phone is always enforced
             s.enable_save_alias = True
             s.alias_template = ensure_phone_in_alias_template(s.alias_template)
             s.hourly_quota = max(1, int(s.hourly_quota or 50))
-            if not s.zalo_exe_path or not Path(s.zalo_exe_path).is_file():
+            try:
+                zalo_ok = bool(s.zalo_exe_path) and Path(s.zalo_exe_path).is_file()
+            except OSError:
+                zalo_ok = False
+            if not zalo_ok:
                 detected = detect_zalo_exe_path()
-                if Path(detected).is_file() or not s.zalo_exe_path:
+                try:
+                    detected_ok = Path(detected).is_file()
+                except OSError:
+                    detected_ok = False
+                if detected_ok or not s.zalo_exe_path:
                     s.zalo_exe_path = detected
             return s
         except Exception:
@@ -394,18 +488,123 @@ class DataStore:
 
     def load_templates(self) -> List[Dict[str, str]]:
         if not self.templates_path.exists():
-            self.save_templates(DEFAULT_TEMPLATES)
-            return list(DEFAULT_TEMPLATES)
+            defaults = ensure_default_templates(DEFAULT_TEMPLATES)
+            self.save_templates(defaults)
+            return defaults
         try:
             data = json.loads(self.templates_path.read_text(encoding="utf-8"))
             if isinstance(data, list) and data:
-                return data
+                return ensure_default_templates(data)
         except Exception:
             pass
-        return list(DEFAULT_TEMPLATES)
+        return ensure_default_templates(DEFAULT_TEMPLATES)
 
-    def save_templates(self, templates: List[Dict[str, str]]) -> None:
-        _write_json_atomic(self.templates_path, templates)
+    def save_templates(self, templates: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        normalized = ensure_default_templates(templates)
+        _write_json_atomic(self.templates_path, normalized)
+        return normalized
+
+    def add_template(
+        self,
+        templates: List[Dict[str, str]],
+        name: str,
+        content: str,
+        friend_greeting: str = "",
+        image_folder: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, str]], int]:
+        """Add a new custom saved template. Rejects empty fields or default/duplicate names."""
+        clean_name = str(name or "").strip()
+        clean_content = str(content or "").strip()
+        if not clean_name:
+            raise ValueError("Vui lòng nhập tên mẫu tin nhắn.")
+        if not clean_content:
+            raise ValueError("Vui lòng nhập nội dung tin nhắn trước khi lưu mẫu.")
+        if is_default_template_name(clean_name):
+            raise ValueError("Không thể đặt trùng tên hoặc ghi đè 3 mẫu mặc định ban đầu. Vui lòng chọn tên khác.")
+
+        normalized = ensure_default_templates(templates)
+        low_target = clean_name.lower()
+        for existing in normalized:
+            if str(existing.get("name") or "").strip().lower() == low_target:
+                raise ValueError(f"Mẫu '{clean_name}' đã tồn tại.")
+
+        entry: Dict[str, str] = {
+            "name": clean_name,
+            "content": clean_content,
+            "friend_greeting": str(friend_greeting or "").strip(),
+        }
+        if image_folder is not None:
+            entry["image_folder"] = str(image_folder).strip()
+
+        normalized.append(entry)
+        saved = self.save_templates(normalized)
+        return saved, len(saved) - 1
+
+    def update_template(
+        self,
+        templates: List[Dict[str, str]],
+        index: int,
+        content: str,
+        friend_greeting: str = "",
+        image_folder: Optional[str] = None,
+        new_name: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, str]], int]:
+        """Update an existing custom saved template. Strictly blocks modifying the 3 initial default templates."""
+        normalized = ensure_default_templates(templates)
+        if not (0 <= index < len(normalized)):
+            raise ValueError("Không tìm thấy mẫu cần cập nhật.")
+        target = normalized[index]
+        if is_default_template(target):
+            raise ValueError(
+                "Không được phép cập nhật 3 mẫu mặc định ban đầu. Hãy bấm 'Lưu mẫu mới' để tạo bản mẫu riêng."
+            )
+
+        clean_content = str(content or "").strip()
+        if not clean_content:
+            raise ValueError("Nội dung tin nhắn không được để trống.")
+
+        clean_name = str(new_name if new_name is not None else target.get("name") or "").strip()
+        if not clean_name:
+            raise ValueError("Tên mẫu không được để trống.")
+        if is_default_template_name(clean_name):
+            raise ValueError("Không thể đổi tên trùng với 3 mẫu mặc định ban đầu. Vui lòng chọn tên khác.")
+
+        low_name = clean_name.lower()
+        for i, existing in enumerate(normalized):
+            if i != index and str(existing.get("name") or "").strip().lower() == low_name:
+                raise ValueError(f"Tên mẫu '{clean_name}' đã tồn tại. Vui lòng chọn tên khác.")
+
+        updated_entry: Dict[str, str] = {
+            "name": clean_name,
+            "content": clean_content,
+            "friend_greeting": str(friend_greeting or "").strip(),
+        }
+        if image_folder is not None:
+            updated_entry["image_folder"] = str(image_folder).strip()
+        elif "image_folder" in target:
+            updated_entry["image_folder"] = str(target.get("image_folder") or "").strip()
+
+        normalized[index] = updated_entry
+        saved = self.save_templates(normalized)
+        return saved, index
+
+    def delete_template(
+        self,
+        templates: List[Dict[str, str]],
+        index: int,
+    ) -> Tuple[List[Dict[str, str]], str]:
+        """Delete a custom saved template. Strictly blocks deleting the 3 initial default templates."""
+        normalized = ensure_default_templates(templates)
+        if not (0 <= index < len(normalized)):
+            raise ValueError("Không tìm thấy mẫu cần xóa.")
+        target = normalized[index]
+        if is_default_template(target):
+            raise ValueError("Không được phép xóa 3 mẫu mặc định ban đầu.")
+
+        deleted_name = str(target.get("name") or "").strip()
+        del normalized[index]
+        saved = self.save_templates(normalized)
+        return saved, deleted_name
 
     def load_history(self) -> Dict[str, dict]:
         if not self.history_path.exists():

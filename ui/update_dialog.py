@@ -259,7 +259,7 @@ class UpdateDialog(QDialog):
         self.btn_check.setMinimumHeight(32)
         self.btn_check.clicked.connect(self._on_check_update)
 
-        self.btn_apply = QPushButton("⬇ Tải & Cập nhật ngay")
+        self.btn_apply = QPushButton("⬇ Tải && Cập nhật ngay")
         self.btn_apply.setObjectName("successBtn")
         self.btn_apply.setMinimumHeight(32)
         self.btn_apply.setEnabled(False)

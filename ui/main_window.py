@@ -48,6 +48,8 @@ from core.campaign_store import (
     CampaignState,
     DataStore,
     ensure_phone_in_alias_template,
+    is_default_template,
+    is_default_template_name,
     list_images_in_folder,
     render_message,
 )
@@ -168,6 +170,27 @@ QPushButton#primaryBtn {
 QPushButton#primaryBtn:hover {
     background-color: #0054D1;
 }
+QPushButton#primaryBtn:disabled {
+    background-color: #93C5FD;
+    color: #F8FAFC;
+    border: none;
+}
+QPushButton#successBtn {
+    background-color: #039855;
+    color: #FFFFFF;
+    border: none;
+    font-weight: 700;
+    padding: 6px 14px;
+    min-height: 22px;
+}
+QPushButton#successBtn:hover {
+    background-color: #027A48;
+}
+QPushButton#successBtn:disabled {
+    background-color: #D1FADF;
+    color: #667085;
+    border: 1px solid #A6F4C5;
+}
 QPushButton#dangerBtn {
     background-color: #D92D20;
     color: #FFFFFF;
@@ -178,6 +201,63 @@ QPushButton#dangerBtn {
 }
 QPushButton#dangerBtn:hover {
     background-color: #B42318;
+}
+QPushButton#dangerBtn:disabled {
+    background-color: #F2F4F7;
+    color: #98A2B3;
+    border: 1px solid #EAECF0;
+}
+QPushButton#tplSaveBtn {
+    background-color: #EFF6FF;
+    color: #175CD3;
+    border: 1px solid #BFDBFE;
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 18px;
+    font-weight: 600;
+    font-size: 11px;
+}
+QPushButton#tplSaveBtn:hover {
+    background-color: #DBEAFE;
+    border-color: #93C5FD;
+}
+QPushButton#tplUpdateBtn {
+    background-color: #ECFDF3;
+    color: #027A48;
+    border: 1px solid #A6F4C5;
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 18px;
+    font-weight: 600;
+    font-size: 11px;
+}
+QPushButton#tplUpdateBtn:hover {
+    background-color: #D1FADF;
+    border-color: #6CE9A6;
+}
+QPushButton#tplUpdateBtn:disabled {
+    background-color: #F9FAFB;
+    color: #98A2B3;
+    border: 1px solid #EAECF0;
+}
+QPushButton#tplDeleteBtn {
+    background-color: #FEF3F2;
+    color: #B42318;
+    border: 1px solid #FECDCA;
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 18px;
+    font-weight: 600;
+    font-size: 11px;
+}
+QPushButton#tplDeleteBtn:hover {
+    background-color: #FEE4E2;
+    border-color: #FDA29B;
+}
+QPushButton#tplDeleteBtn:disabled {
+    background-color: #F9FAFB;
+    color: #98A2B3;
+    border: 1px solid #EAECF0;
 }
 QPushButton#chipBtn {
     background-color: #EFF6FF;
@@ -296,7 +376,7 @@ class PasteDataDialog(QDialog):
         btns.addStretch()
         b_cancel = QPushButton("Hủy")
         b_cancel.clicked.connect(self.reject)
-        b_ok = QPushButton("Phân tích & Nhập danh sách")
+        b_ok = QPushButton("Phân tích && Nhập danh sách")
         b_ok.setObjectName("primaryBtn")
         b_ok.clicked.connect(self.accept)
         btns.addWidget(b_cancel)
@@ -337,7 +417,10 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_settings_to_ui()
-        self._load_templates_into_ui()
+        self._load_templates_into_ui(
+            selected_name=self.settings.selected_template_name or None,
+            preserve_saved_fields=True,
+        )
 
         # Automatically restore last loaded customer queue & exact resume position if interrupted
         self._restore_saved_session()
@@ -416,22 +499,22 @@ class MainWindow(QMainWindow):
         self.lbl_zalo_badge.setStyleSheet(
             "background:#F2F4F7; color:#344054; border-radius:12px; padding:4px 10px; font-weight:600; border:none;"
         )
-        btn_check_zalo = QPushButton("🔌 Kiểm tra Zalo")
-        btn_check_zalo.clicked.connect(self._on_test_zalo_connection)
-        btn_calibrate = QPushButton("🎯 Hiệu chỉnh UI")
-        btn_calibrate.clicked.connect(self._on_open_calibration)
+        self.btn_check_zalo = QPushButton("🔌 Kiểm tra Zalo")
+        self.btn_check_zalo.clicked.connect(self._on_test_zalo_connection)
+        self.btn_calibrate = QPushButton("🎯 Hiệu chỉnh UI")
+        self.btn_calibrate.clicked.connect(self._on_open_calibration)
         self.btn_update = QPushButton(f"⬆ Cập nhật v{self.app_version}")
         self.btn_update.setToolTip("Kiểm tra & cập nhật phiên bản mới từ GitHub (hoặc đẩy bản mới lên GitHub)")
         self.btn_update.clicked.connect(self._on_open_update)
-        btn_sample = QPushButton("📄 Nạp Data Mẫu")
-        btn_sample.clicked.connect(self._on_load_sample)
+        self.btn_sample = QPushButton("📄 Nạp Data Mẫu")
+        self.btn_sample.clicked.connect(self._on_load_sample)
 
         h_lay.addWidget(self.report_capsule)
         h_lay.addWidget(self.lbl_zalo_badge)
-        h_lay.addWidget(btn_check_zalo)
-        h_lay.addWidget(btn_calibrate)
+        h_lay.addWidget(self.btn_check_zalo)
+        h_lay.addWidget(self.btn_calibrate)
         h_lay.addWidget(self.btn_update)
-        h_lay.addWidget(btn_sample)
+        h_lay.addWidget(self.btn_sample)
         root.addWidget(header)
 
         # Vertical splitter: Top Workspace | Bottom Results & Log
@@ -462,23 +545,23 @@ class MainWindow(QMainWindow):
 
         btn_grid = QGridLayout()
         btn_grid.setSpacing(6)
-        btn_import = QPushButton("📂 Nhập Excel / CSV / TXT")
-        btn_import.setMinimumHeight(28)
-        btn_import.clicked.connect(self._on_import_file)
-        btn_paste = QPushButton("📋 Dán nhanh Data")
-        btn_paste.setMinimumHeight(28)
-        btn_paste.clicked.connect(self._on_paste_data)
-        btn_clean = QPushButton("🧹 Lọc bỏ SĐT sai")
-        btn_clean.setMinimumHeight(28)
-        btn_clean.clicked.connect(self._on_remove_invalid)
-        btn_clear = QPushButton("🗑 Xóa danh sách")
-        btn_clear.setMinimumHeight(28)
-        btn_clear.clicked.connect(self._on_clear_customers)
+        self.btn_import = QPushButton("📂 Nhập Excel / CSV / TXT")
+        self.btn_import.setMinimumHeight(28)
+        self.btn_import.clicked.connect(self._on_import_file)
+        self.btn_paste = QPushButton("📋 Dán nhanh Data")
+        self.btn_paste.setMinimumHeight(28)
+        self.btn_paste.clicked.connect(self._on_paste_data)
+        self.btn_clean = QPushButton("🧹 Lọc bỏ SĐT sai")
+        self.btn_clean.setMinimumHeight(28)
+        self.btn_clean.clicked.connect(self._on_remove_invalid)
+        self.btn_clear = QPushButton("🗑 Xóa danh sách")
+        self.btn_clear.setMinimumHeight(28)
+        self.btn_clear.clicked.connect(self._on_clear_customers)
 
-        btn_grid.addWidget(btn_import, 0, 0)
-        btn_grid.addWidget(btn_paste, 0, 1)
-        btn_grid.addWidget(btn_clean, 1, 0)
-        btn_grid.addWidget(btn_clear, 1, 1)
+        btn_grid.addWidget(self.btn_import, 0, 0)
+        btn_grid.addWidget(self.btn_paste, 0, 1)
+        btn_grid.addWidget(self.btn_clean, 1, 0)
+        btn_grid.addWidget(self.btn_clear, 1, 1)
         lay.addLayout(btn_grid)
 
         # Green-box Panel 1 Action: Ultra-Fast Zalo Data Existence Scanner (keeps ONLY active Zalo numbers!)
@@ -563,15 +646,34 @@ class MainWindow(QMainWindow):
         self.cmb_templates.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_templates.setMinimumContentsLength(10)
         self.cmb_templates.currentIndexChanged.connect(self._on_template_selected)
-        btn_save_tpl = QPushButton("💾 Lưu mẫu")
-        btn_save_tpl.setMinimumHeight(28)
-        btn_save_tpl.clicked.connect(self._on_save_template)
         lbl_tpl = QLabel("Mẫu:")
         lbl_tpl.setStyleSheet("background: transparent;")
         tpl_row.addWidget(lbl_tpl)
         tpl_row.addWidget(self.cmb_templates, stretch=1)
-        tpl_row.addWidget(btn_save_tpl)
         lay.addLayout(tpl_row)
+
+        tpl_act_row = QHBoxLayout()
+        tpl_act_row.setSpacing(5)
+        self.btn_save_tpl = QPushButton("💾 Lưu mẫu mới")
+        self.btn_save_tpl.setObjectName("tplSaveBtn")
+        self.btn_save_tpl.setMinimumHeight(25)
+        self.btn_save_tpl.setToolTip("Lưu nội dung hiện tại thành một mẫu mới (giữ nguyên 3 mẫu mặc định ban đầu)")
+        self.btn_save_tpl.clicked.connect(self._on_save_template)
+
+        self.btn_update_tpl = QPushButton("✏ Cập nhật")
+        self.btn_update_tpl.setObjectName("tplUpdateBtn")
+        self.btn_update_tpl.setMinimumHeight(25)
+        self.btn_update_tpl.clicked.connect(self._on_update_template)
+
+        self.btn_delete_tpl = QPushButton("🗑 Xóa mẫu")
+        self.btn_delete_tpl.setObjectName("tplDeleteBtn")
+        self.btn_delete_tpl.setMinimumHeight(25)
+        self.btn_delete_tpl.clicked.connect(self._on_delete_template)
+
+        tpl_act_row.addWidget(self.btn_save_tpl, stretch=1)
+        tpl_act_row.addWidget(self.btn_update_tpl, stretch=1)
+        tpl_act_row.addWidget(self.btn_delete_tpl, stretch=1)
+        lay.addLayout(tpl_act_row)
 
         # Variable insertion chips (clean 3-col grid with '+ Giới tính', '+ Mã căn', and '+ Tên Zalo')
         chip_grid = QGridLayout()
@@ -925,10 +1027,10 @@ class MainWindow(QMainWindow):
         hist_row = QHBoxLayout()
         hist_row.setSpacing(6)
         hist_row.addWidget(self.chk_skip_history, stretch=1)
-        btn_clr_hist = QPushButton("Xóa lịch sử")
-        btn_clr_hist.setMinimumHeight(28)
-        btn_clr_hist.clicked.connect(self._on_clear_history)
-        hist_row.addWidget(btn_clr_hist)
+        self.btn_clr_hist = QPushButton("Xóa lịch sử")
+        self.btn_clr_hist.setMinimumHeight(28)
+        self.btn_clr_hist.clicked.connect(self._on_clear_history)
+        hist_row.addWidget(self.btn_clr_hist)
 
         lay.addWidget(self.chk_background_mode)
         lay.addLayout(hist_row)
@@ -1034,6 +1136,7 @@ class MainWindow(QMainWindow):
 
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
+        self.txt_log.setMaximumBlockCount(5000)
         self.txt_log.setFont(QFont("Consolas", 10))
         self.txt_log.setStyleSheet("background:#0F172A; color:#E2E8F0; border-radius:6px; padding:6px;")
 
@@ -1108,42 +1211,246 @@ class MainWindow(QMainWindow):
         s.skip_if_already_friend = self.chk_skip_friends.isChecked()
         s.dry_run = self.chk_dry_run.isChecked()
         s.image_folder = self.txt_image_folder.text().strip()
+        cur_tpl = self._current_template()
+        if cur_tpl is not None:
+            s.selected_template_name = str(cur_tpl.get("name") or "").strip()
         return s
 
-    def _load_templates_into_ui(self) -> None:
+    def _current_template(self) -> Optional[dict]:
+        idx = self.cmb_templates.currentIndex()
+        if 0 <= idx < len(self.templates):
+            return self.templates[idx]
+        return None
+
+    def _sync_template_action_buttons(self) -> None:
+        tpl = self._current_template()
+        is_custom = tpl is not None and not is_default_template(tpl)
+        self.btn_update_tpl.setEnabled(is_custom)
+        self.btn_delete_tpl.setEnabled(is_custom)
+        if is_custom and tpl is not None:
+            name = str(tpl.get("name") or "").strip()
+            self.btn_update_tpl.setToolTip(
+                f"Cập nhật nội dung, lời chào, thư mục ảnh hoặc đổi tên mẫu '{name}'"
+            )
+            self.btn_delete_tpl.setToolTip(
+                f"Xóa mẫu '{name}' khỏi danh sách đã lưu (3 mẫu mặc định ban đầu luôn giữ nguyên)"
+            )
+        else:
+            self.btn_update_tpl.setToolTip(
+                "3 mẫu mặc định ban đầu được khóa bảo vệ — không thể cập nhật (bấm 'Lưu mẫu mới' để tạo mẫu riêng)"
+            )
+            self.btn_delete_tpl.setToolTip(
+                "3 mẫu mặc định ban đầu được khóa bảo vệ — không thể xóa"
+            )
+
+    def _load_templates_into_ui(
+        self,
+        selected_name: Optional[str] = None,
+        preserve_saved_fields: bool = False,
+    ) -> None:
         self.cmb_templates.blockSignals(True)
         self.cmb_templates.clear()
         for t in self.templates:
-            self.cmb_templates.addItem(t.get("name", "Mẫu"))
-        self.cmb_templates.blockSignals(False)
-        if self.templates:
-            self._on_template_selected(0)
+            raw_name = str(t.get("name") or "Mẫu").strip()
+            display = f"🔒 {raw_name}" if is_default_template(t) else raw_name
+            self.cmb_templates.addItem(display, raw_name)
 
-    def _on_template_selected(self, idx: int) -> None:
+        target_idx = 0
+        if selected_name:
+            want_low = selected_name.strip().lower()
+            for i, t in enumerate(self.templates):
+                if str(t.get("name") or "").strip().lower() == want_low:
+                    target_idx = i
+                    break
+
+        if self.templates:
+            self.cmb_templates.setCurrentIndex(target_idx)
+        self.cmb_templates.blockSignals(False)
+
+        if self.templates:
+            self._on_template_selected(target_idx, preserve_saved_fields=preserve_saved_fields)
+        else:
+            self._sync_template_action_buttons()
+
+    def _on_template_selected(self, idx: int, preserve_saved_fields: bool = False) -> None:
         if 0 <= idx < len(self.templates):
             t = self.templates[idx]
             self.txt_message.setPlainText(t.get("content", ""))
-            if t.get("friend_greeting"):
+            if t.get("friend_greeting") and (
+                not preserve_saved_fields or not self.txt_friend_greet.text().strip()
+            ):
                 self.txt_friend_greet.setText(t["friend_greeting"])
                 self.txt_friend_greet.setCursorPosition(0)
+            if "image_folder" in t and (
+                not preserve_saved_fields or not self.txt_image_folder.text().strip()
+            ):
+                self.txt_image_folder.setText(str(t.get("image_folder") or "").strip())
+                self._update_image_folder_info()
+            self.settings.selected_template_name = str(t.get("name") or "").strip()
+            self._sync_template_action_buttons()
             self._update_preview()
+        else:
+            self._sync_template_action_buttons()
 
     def _on_save_template(self) -> None:
         content = self.txt_message.toPlainText().strip()
         if not content:
             QMessageBox.warning(self, "Trống nội dung", "Vui lòng nhập nội dung tin nhắn trước khi lưu mẫu.")
             return
-        name, ok = QInputDialog.getText(self, "Lưu mẫu tin nhắn", "Nhập tên mẫu:")
-        if ok and name.strip():
-            self.templates.append({
-                "name": name.strip(),
-                "content": content,
-                "friend_greeting": self.txt_friend_greet.text().strip(),
-            })
-            self.store.save_templates(self.templates)
-            self._load_templates_into_ui()
-            self.cmb_templates.setCurrentIndex(len(self.templates) - 1)
-            self._append_log(f"Đã lưu mẫu tin nhắn mới: {name.strip()}")
+        name, ok = QInputDialog.getText(self, "Lưu mẫu tin nhắn mới", "Nhập tên mẫu mới:")
+        if not ok:
+            return
+        clean_name = name.strip()
+        if not clean_name:
+            QMessageBox.warning(self, "Thiếu tên mẫu", "Vui lòng nhập tên cho mẫu tin nhắn mới.")
+            return
+        if is_default_template_name(clean_name):
+            QMessageBox.warning(
+                self,
+                "Không thể ghi đè mẫu mặc định",
+                "Không được phép đặt trùng tên hoặc cập nhật 3 mẫu mặc định ban đầu.\n"
+                "Vui lòng đặt một tên khác cho mẫu mới của bạn.",
+            )
+            return
+
+        # If a custom saved template with the same name already exists, offer updating it directly
+        existing_idx = next(
+            (
+                i
+                for i, t in enumerate(self.templates)
+                if str(t.get("name") or "").strip().lower() == clean_name.lower()
+            ),
+            None,
+        )
+        friend_greet = self.txt_friend_greet.text().strip()
+        img_folder = self.txt_image_folder.text().strip()
+
+        if existing_idx is not None:
+            existing_name = str(self.templates[existing_idx].get("name") or clean_name).strip()
+            ans = QMessageBox.question(
+                self,
+                "Mẫu đã tồn tại",
+                f"Mẫu '{existing_name}' đã có trong danh sách đã lưu.\n"
+                "Bạn có muốn cập nhật nội dung mới vào mẫu này không?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                self.templates, _ = self.store.update_template(
+                    self.templates,
+                    existing_idx,
+                    content=content,
+                    friend_greeting=friend_greet,
+                    image_folder=img_folder,
+                    new_name=existing_name,
+                )
+            except ValueError as exc:
+                QMessageBox.warning(self, "Không thể cập nhật mẫu", str(exc))
+                return
+            self._load_templates_into_ui(selected_name=existing_name)
+            self.store.save_settings(self._collect_settings_from_ui())
+            self._append_log(f"✏ Đã cập nhật mẫu tin nhắn: {existing_name}")
+            return
+
+        try:
+            self.templates, _ = self.store.add_template(
+                self.templates,
+                name=clean_name,
+                content=content,
+                friend_greeting=friend_greet,
+                image_folder=img_folder,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "Không thể lưu mẫu", str(exc))
+            return
+
+        self._load_templates_into_ui(selected_name=clean_name)
+        self.store.save_settings(self._collect_settings_from_ui())
+        self._append_log(f"💾 Đã lưu mẫu tin nhắn mới: {clean_name}")
+
+    def _on_update_template(self) -> None:
+        idx = self.cmb_templates.currentIndex()
+        if not (0 <= idx < len(self.templates)):
+            return
+        cur = self.templates[idx]
+        if is_default_template(cur):
+            QMessageBox.warning(
+                self,
+                "Không thể cập nhật mẫu mặc định",
+                "Không được phép cập nhật 3 mẫu mặc định ban đầu.\n"
+                "Hãy bấm '💾 Lưu mẫu mới' nếu bạn muốn lưu nội dung chỉnh sửa thành mẫu riêng.",
+            )
+            return
+        content = self.txt_message.toPlainText().strip()
+        if not content:
+            QMessageBox.warning(self, "Trống nội dung", "Vui lòng nhập nội dung tin nhắn trước khi cập nhật mẫu.")
+            return
+
+        cur_name = str(cur.get("name") or "").strip()
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Cập nhật mẫu đã lưu",
+            f"Cập nhật mẫu '{cur_name}' (giữ nguyên hoặc đổi tên mới):",
+            text=cur_name,
+        )
+        if not ok:
+            return
+
+        clean_new_name = new_name.strip()
+        try:
+            self.templates, _ = self.store.update_template(
+                self.templates,
+                idx,
+                content=content,
+                friend_greeting=self.txt_friend_greet.text().strip(),
+                image_folder=self.txt_image_folder.text().strip(),
+                new_name=clean_new_name,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "Không thể cập nhật mẫu", str(exc))
+            return
+
+        self._load_templates_into_ui(selected_name=clean_new_name)
+        self.store.save_settings(self._collect_settings_from_ui())
+        if clean_new_name != cur_name:
+            self._append_log(f"✏ Đã cập nhật & đổi tên mẫu '{cur_name}' -> '{clean_new_name}'")
+        else:
+            self._append_log(f"✏ Đã cập nhật mẫu tin nhắn: {clean_new_name}")
+
+    def _on_delete_template(self) -> None:
+        idx = self.cmb_templates.currentIndex()
+        if not (0 <= idx < len(self.templates)):
+            return
+        cur = self.templates[idx]
+        if is_default_template(cur):
+            QMessageBox.warning(
+                self,
+                "Không thể xóa mẫu mặc định",
+                "Không được phép xóa 3 mẫu mặc định ban đầu.",
+            )
+            return
+
+        cur_name = str(cur.get("name") or "").strip()
+        ans = QMessageBox.question(
+            self,
+            "Xác nhận xóa mẫu",
+            f"Bạn có chắc muốn xóa mẫu '{cur_name}' không?\n"
+            "(3 mẫu mặc định ban đầu luôn được giữ nguyên.)",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            self.templates, deleted_name = self.store.delete_template(self.templates, idx)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Không thể xóa mẫu", str(exc))
+            return
+
+        next_idx = min(idx, len(self.templates) - 1)
+        next_name = str(self.templates[next_idx].get("name") or "").strip() if self.templates else ""
+        self._load_templates_into_ui(selected_name=next_name)
+        self.store.save_settings(self._collect_settings_from_ui())
+        self._append_log(f"🗑 Đã xóa mẫu tin nhắn: {deleted_name}")
 
     def _insert_token(self, token: str) -> None:
         cursor = self.txt_message.textCursor()
@@ -1299,54 +1606,58 @@ class MainWindow(QMainWindow):
         next_idx = self.campaign_state.next_index if self.campaign_state else 0
         history = self.store.load_history()
 
-        self.tbl_customers.setRowCount(len(self.customers))
-        for i, c in enumerate(self.customers):
-            alias_val = c.format_alias(alias_fmt) if c.is_valid else "-"
-            saved_st = row_statuses.get(str(i))
-            if saved_st and saved_st.get("msg_status"):
-                status_val = saved_st["msg_status"]
-            elif not c.is_valid:
-                status_val = f"Lỗi: {c.parse_note}"
-            elif c.phone and "thành công" in str(history.get(c.phone, {}).get("status", "")).lower():
-                status_val = "Đã gửi (Bỏ qua trùng)"
-            elif i < next_idx:
-                status_val = "Đã qua"
-            elif i == next_idx and next_idx > 0:
-                status_val = "⏭ Chờ chạy tiếp"
-            elif c.extra.get("zalo_verified"):
-                status_val = "✅ Có Zalo"
-            else:
-                status_val = "Hợp lệ"
-
-            vals = [
-                str(i + 1),
-                c.full_name or "(Chưa có tên)",
-                format_gender_display(getattr(c, "gender", ""), c.salutation),
-                c.phone or c.raw_phone,
-                c.unit_code or "-",
-                c.carrier or "-",
-                alias_val,
-                status_val,
-            ]
-            st_low = status_val.lower()
-            for col, text in enumerate(vals):
-                item = QTableWidgetItem(text)
-                if not c.is_valid:
-                    item.setBackground(QColor("#FEF3F2"))
-                    item.setForeground(QColor("#B42318"))
-                elif "thành công" in st_low or "đã gửi" in st_low or ("có zalo" in st_low and "không có zalo" not in st_low):
-                    item.setBackground(QColor("#ECFDF3"))
-                    item.setForeground(QColor("#027A48"))
-                elif "không có zalo" in st_low:
-                    item.setBackground(QColor("#FEF3F2"))
-                    item.setForeground(QColor("#B42318"))
-                elif "bỏ qua" in st_low or "chưa đăng ký" in st_low or "thất bại" in st_low:
-                    item.setBackground(QColor("#FFFAEB"))
-                    item.setForeground(QColor("#B54708"))
+        self.tbl_customers.setUpdatesEnabled(False)
+        try:
+            self.tbl_customers.setRowCount(len(self.customers))
+            for i, c in enumerate(self.customers):
+                alias_val = c.format_alias(alias_fmt) if c.is_valid else "-"
+                saved_st = row_statuses.get(str(i))
+                if saved_st and saved_st.get("msg_status"):
+                    status_val = saved_st["msg_status"]
+                elif not c.is_valid:
+                    status_val = f"Lỗi: {c.parse_note}"
+                elif c.phone and "thành công" in str(history.get(c.phone, {}).get("status", "")).lower():
+                    status_val = "Đã gửi (Bỏ qua trùng)"
+                elif i < next_idx:
+                    status_val = "Đã qua"
                 elif i == next_idx and next_idx > 0:
-                    item.setBackground(QColor("#EFF6FF"))
-                    item.setForeground(QColor("#0054D1"))
-                self.tbl_customers.setItem(i, col, item)
+                    status_val = "⏭ Chờ chạy tiếp"
+                elif c.extra.get("zalo_verified"):
+                    status_val = "✅ Có Zalo"
+                else:
+                    status_val = "Hợp lệ"
+
+                vals = [
+                    str(i + 1),
+                    c.full_name or "(Chưa có tên)",
+                    format_gender_display(getattr(c, "gender", ""), c.salutation),
+                    c.phone or c.raw_phone,
+                    c.unit_code or "-",
+                    c.carrier or "-",
+                    alias_val,
+                    status_val,
+                ]
+                st_low = status_val.lower()
+                for col, text in enumerate(vals):
+                    item = QTableWidgetItem(text)
+                    if not c.is_valid:
+                        item.setBackground(QColor("#FEF3F2"))
+                        item.setForeground(QColor("#B42318"))
+                    elif "thành công" in st_low or "đã gửi" in st_low or ("có zalo" in st_low and "không có zalo" not in st_low):
+                        item.setBackground(QColor("#ECFDF3"))
+                        item.setForeground(QColor("#027A48"))
+                    elif "không có zalo" in st_low:
+                        item.setBackground(QColor("#FEF3F2"))
+                        item.setForeground(QColor("#B42318"))
+                    elif "bỏ qua" in st_low or "chưa đăng ký" in st_low or "thất bại" in st_low:
+                        item.setBackground(QColor("#FFFAEB"))
+                        item.setForeground(QColor("#B54708"))
+                    elif i == next_idx and next_idx > 0:
+                        item.setBackground(QColor("#EFF6FF"))
+                        item.setForeground(QColor("#0054D1"))
+                    self.tbl_customers.setItem(i, col, item)
+        finally:
+            self.tbl_customers.setUpdatesEnabled(True)
 
     def _append_alias_token(self, token: str) -> None:
         """Append alias token ({ten_zalo}, {sdt}, {ma_can}) in the exact order clicked by the user."""
@@ -1371,9 +1682,13 @@ class MainWindow(QMainWindow):
     def _refresh_customer_table_aliases(self) -> None:
         raw_fmt = self.cmb_alias_fmt.currentText().strip()
         alias_fmt = ensure_phone_in_alias_template(raw_fmt) if raw_fmt else "{ten_zalo} - {sdt} - {ma_can}"
-        for i, c in enumerate(self.customers):
-            if c.is_valid and self.tbl_customers.item(i, 6):
-                self.tbl_customers.item(i, 6).setText(c.format_alias(alias_fmt))
+        self.tbl_customers.setUpdatesEnabled(False)
+        try:
+            for i, c in enumerate(self.customers):
+                if c.is_valid and self.tbl_customers.item(i, 6):
+                    self.tbl_customers.item(i, 6).setText(c.format_alias(alias_fmt))
+        finally:
+            self.tbl_customers.setUpdatesEnabled(True)
         self._update_preview()
 
     def _update_preview(self) -> None:
@@ -1416,7 +1731,40 @@ class MainWindow(QMainWindow):
                 self.lbl_alias_preview.setText(f"👁 Mẫu lưu: {step_preview}")
                 self.lbl_alias_preview.setStyleSheet("color:#027A48; font-size:11px; font-weight:600; padding-left:2px; background:transparent;")
 
+    def _is_task_running(self) -> bool:
+        return bool(
+            (self.worker and self.worker.isRunning())
+            or (self.exist_scan_thread and self.exist_scan_thread.isRunning())
+        )
+
+    def _set_data_controls_enabled(self, enabled: bool) -> None:
+        for btn in (
+            self.btn_import,
+            self.btn_paste,
+            self.btn_clean,
+            self.btn_clear,
+            self.btn_sample,
+            self.btn_check_zalo,
+            self.btn_calibrate,
+            self.btn_scan_labels,
+            self.btn_clr_hist,
+            self.btn_send_report_now,
+        ):
+            btn.setEnabled(enabled)
+
+    def _guard_if_running(self, action_label: str) -> bool:
+        if self._is_task_running():
+            QMessageBox.warning(
+                self,
+                "Đang chạy tiến trình",
+                f"Vui lòng bấm 'Dừng' tiến trình hiện tại trước khi {action_label}.",
+            )
+            return True
+        return False
+
     def _on_import_file(self) -> None:
+        if self._guard_if_running("nhập danh sách khách hàng mới"):
+            return
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Chọn file Data Khách Hàng",
@@ -1427,6 +1775,14 @@ class MainWindow(QMainWindow):
             return
         try:
             records, dups = load_customer_file(path, default_salutation=self.settings.default_salutation)
+            if not records:
+                QMessageBox.warning(
+                    self,
+                    "File trống dữ liệu",
+                    f"Không tìm thấy dòng khách hàng nào trong file '{Path(path).name}'.\n"
+                    "Danh sách hiện tại của bạn vẫn được giữ nguyên.",
+                )
+                return
             fname = Path(path).name
             self._set_customers(records, dups, source_name=fname, source_path=str(path), preserve_if_same=True)
             resume_msg = ""
@@ -1437,14 +1793,25 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Lỗi đọc file", str(exc))
 
     def _on_paste_data(self) -> None:
+        if self._guard_if_running("dán danh sách khách hàng mới"):
+            return
         dlg = PasteDataDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             txt = dlg.editor.toPlainText()
             records, dups = parse_pasted_text(txt, default_salutation=self.settings.default_salutation)
+            if not records:
+                QMessageBox.warning(
+                    self,
+                    "Chưa có dữ liệu dán",
+                    "Không thấy dòng khách hàng nào trong ô dán nhanh.\nDanh sách hiện tại vẫn được giữ nguyên.",
+                )
+                return
             self._set_customers(records, dups, source_name="Dữ liệu dán nhanh", preserve_if_same=True)
             self._append_log(f"Đã phân tích dữ liệu dán: {len(records)} khách (lọc trùng {dups}).")
 
     def _on_load_sample(self) -> None:
+        if self._guard_if_running("nạp Data mẫu"):
+            return
         sample_path = self.data_dir / "mau_data_khach_hang.xlsx"
         if not sample_path.exists():
             QMessageBox.information(
@@ -1454,7 +1821,11 @@ class MainWindow(QMainWindow):
                 "Hãy bấm '📂 Nhập Excel / CSV / TXT' hoặc '📋 Dán nhanh Data' để nạp danh sách khách hàng của bạn.",
             )
             return
-        records, dups = load_customer_file(sample_path, default_salutation=self.settings.default_salutation)
+        try:
+            records, dups = load_customer_file(sample_path, default_salutation=self.settings.default_salutation)
+        except Exception as exc:
+            QMessageBox.critical(self, "Lỗi đọc file Data mẫu", str(exc))
+            return
         self._set_customers(
             records,
             dups,
@@ -1468,17 +1839,53 @@ class MainWindow(QMainWindow):
         self._append_log(f"Đã nạp dữ liệu '{sample_path.name}': {len(records)} khách (lọc trùng {dups}){resume_msg}.")
 
     def _on_remove_invalid(self) -> None:
-        valid = [c for c in self.customers if c.is_valid]
-        removed = len(self.customers) - len(valid)
+        if self._guard_if_running("lọc bỏ SĐT sai"):
+            return
+        if not self.customers:
+            return
+        valid_pairs = [(i, c) for i, c in enumerate(self.customers) if c.is_valid]
+        removed = len(self.customers) - len(valid_pairs)
+        if removed == 0:
+            self._append_log("Danh sách hiện không có SĐT sai chuẩn nào (giữ nguyên vị trí chạy).")
+            return
+        old_next = self.campaign_state.next_index if self.campaign_state else 0
         src_name = self.campaign_state.source_name if self.campaign_state else ""
         src_path = self.campaign_state.source_path if self.campaign_state else ""
+        new_next = sum(1 for orig_i, _ in valid_pairs if orig_i < old_next)
+        valid = [c for _, c in valid_pairs]
         self._set_customers(valid, self._dup_count, source_name=src_name, source_path=src_path, preserve_if_same=False)
-        self._append_log(f"Đã xóa {removed} dòng sai SĐT.")
+        if self.campaign_state is not None and 0 < new_next <= len(self.customers):
+            self.campaign_state.next_index = new_next
+            self.store.save_checkpoint(self.campaign_state)
+            self._populate_customer_table()
+            self._update_resume_banner()
+            if new_next < len(self.customers):
+                self.tbl_customers.selectRow(new_next)
+                self.tbl_customers.scrollToItem(self.tbl_customers.item(new_next, 0))
+        self._append_log(f"Đã xóa {removed} dòng sai SĐT (giữ nguyên tiến độ chạy).")
 
     def _on_clear_customers(self) -> None:
+        if self._guard_if_running("xóa danh sách khách hàng"):
+            return
+        if not self.customers:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Xác nhận xóa danh sách",
+            f"Bạn có chắc muốn xóa toàn bộ {len(self.customers)} khách hàng đang nạp khỏi danh sách không?\n"
+            "(Lịch sử SĐT đã gửi và danh sách Chặn người lạ vẫn được giữ nguyên.)",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
         self._set_customers([], 0)
+        self.progress_bar.setMaximum(100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%p%")
+        self._append_log("🗑 Đã xóa danh sách khách hàng đang nạp.")
 
     def _on_reset_checkpoint(self) -> None:
+        if self._guard_if_running("đặt lại vị trí chạy"):
+            return
         if not self.customers or not self.campaign_state:
             return
         ans = QMessageBox.question(
@@ -1511,7 +1918,13 @@ class MainWindow(QMainWindow):
             self.lbl_image_info.setStyleSheet("color:#667085; font-size:11px; background:transparent;")
             return
         p = Path(folder)
-        if not p.exists():
+        try:
+            exists = p.exists()
+        except OSError:
+            self.lbl_image_info.setText("⚠️ Không thể truy cập thư mục ảnh (hãy chọn lại thư mục).")
+            self.lbl_image_info.setStyleSheet("color:#B42318; font-size:11px; background:transparent;")
+            return
+        if not exists:
             self.lbl_image_info.setText("⚠️ Thư mục ảnh không tồn tại.")
             self.lbl_image_info.setStyleSheet("color:#B42318; font-size:11px; background:transparent;")
             return
@@ -1533,6 +1946,8 @@ class MainWindow(QMainWindow):
     # Zalo Diagnostics & Label Scanning
     # ------------------------------------------------------------------
     def _on_test_zalo_connection(self) -> None:
+        if self._guard_if_running("kiểm tra kết nối Zalo"):
+            return
         if self.scan_thread and self.scan_thread.isRunning():
             return
         self.lbl_zalo_badge.setText("⏳ Đang kiểm tra Zalo...")
@@ -1549,11 +1964,15 @@ class MainWindow(QMainWindow):
     def _on_conn_test_done(self, info, err: str) -> None:
         if err or not info:
             self.lbl_zalo_badge.setText("❌ Chưa kết nối được Zalo")
-            self.lbl_zalo_badge.setStyleSheet("background:#FEF3F2; color:#B42318; border-radius:12px; padding:4px 10px; font-weight:600;")
+            self.lbl_zalo_badge.setStyleSheet(
+                "background:#FEF3F2; color:#B42318; border-radius:12px; padding:4px 10px; font-weight:600; border:none;"
+            )
             QMessageBox.warning(self, "Kết nối Zalo", f"Không kết nối được Zalo PC:\n{err}")
             return
         self.lbl_zalo_badge.setText(f"🟢 Đã kết nối Zalo ({info['uia_nodes']} nodes)")
-        self.lbl_zalo_badge.setStyleSheet("background:#ECFDF3; color:#027A48; border-radius:12px; padding:4px 10px; font-weight:600;")
+        self.lbl_zalo_badge.setStyleSheet(
+            "background:#ECFDF3; color:#027A48; border-radius:12px; padding:4px 10px; font-weight:600; border:none;"
+        )
         self._append_log(
             f"Kết nối Zalo PC OK: HWND={hex(info['hwnd'])}, DPI={info['dpi_scale']}x, UIA={info['uia_nodes']} nodes."
         )
@@ -1569,6 +1988,8 @@ class MainWindow(QMainWindow):
         self.lbl_label_note.setToolTip("\n".join(labels))
 
     def _on_scan_zalo_labels(self) -> None:
+        if self._guard_if_running("quét danh sách Phân loại từ Zalo"):
+            return
         if self.scan_thread and self.scan_thread.isRunning():
             return
         self._collect_settings_from_ui()
@@ -1613,6 +2034,8 @@ class MainWindow(QMainWindow):
         self._append_log(f"Đã quét {len(labels)} thẻ Phân loại từ Zalo: {', '.join(labels)}")
 
     def _on_open_calibration(self) -> None:
+        if self._guard_if_running("hiệu chỉnh giao diện Zalo"):
+            return
         self._collect_settings_from_ui()
         dlg = CalibrationDialog(self.settings.zalo_exe_path, self.settings.calibration, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -1657,10 +2080,13 @@ class MainWindow(QMainWindow):
             QApplication.quit()
 
     def _on_clear_history(self) -> None:
+        if self._guard_if_running("xóa lịch sử đã gửi"):
+            return
         if QMessageBox.question(
             self, "Xóa lịch sử đã gửi", "Bạn có chắc muốn xóa lịch sử SĐT đã gửi để gửi lại từ đầu?"
         ) == QMessageBox.StandardButton.Yes:
             self.store.clear_history()
+            self._populate_customer_table()
             self._append_log("Đã xóa lịch sử SĐT đã gửi.")
 
     # ------------------------------------------------------------------
@@ -1760,7 +2186,10 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_reset_cursor.setEnabled(False)
         self.btn_skip_wait.setEnabled(True)
+        self._set_data_controls_enabled(False)
+        self.progress_bar.setMaximum(max(1, len(self.customers)))
         self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%p%")
         self.lbl_countdown.setText("🔍 Đang quét toàn bộ data có Zalo (tốc độ cao nhất)...")
 
         src_name = self.campaign_state.source_name if self.campaign_state else ""
@@ -1832,6 +2261,7 @@ class MainWindow(QMainWindow):
         self.btn_stop_scan_zalo.setVisible(False)
         self.btn_start.setEnabled(True)
         self.btn_skip_wait.setEnabled(False)
+        self._set_data_controls_enabled(True)
         self.lbl_countdown.setText("Trạng thái: Đã quét xong Data Zalo")
 
         if not result.dry_run:
@@ -1846,13 +2276,14 @@ class MainWindow(QMainWindow):
                 source_path=src_path,
                 preserve_if_same=False,
             )
-            if self.campaign_state is not None and new_next > 0 and new_next < len(self.customers):
+            if self.campaign_state is not None and 0 < new_next <= len(self.customers):
                 self.campaign_state.next_index = new_next
                 self.store.save_checkpoint(self.campaign_state)
                 self._populate_customer_table()
                 self._update_resume_banner()
-                self.tbl_customers.selectRow(new_next)
-                self.tbl_customers.scrollToItem(self.tbl_customers.item(new_next, 0))
+                if new_next < len(self.customers):
+                    self.tbl_customers.selectRow(new_next)
+                    self.tbl_customers.scrollToItem(self.tbl_customers.item(new_next, 0))
         else:
             self._update_data_stats()
             self._update_resume_banner()
@@ -1877,6 +2308,7 @@ class MainWindow(QMainWindow):
             if not (self.worker and self.worker.isRunning()):
                 self.btn_start.setEnabled(True)
                 self.btn_skip_wait.setEnabled(False)
+                self._set_data_controls_enabled(True)
             self._update_resume_banner()
 
     # ------------------------------------------------------------------
@@ -1894,6 +2326,17 @@ class MainWindow(QMainWindow):
             return
 
         s = self._collect_settings_from_ui()
+        if s.image_folder and not s.dry_run:
+            imgs = list_images_in_folder(s.image_folder)
+            if not imgs:
+                ans_img = QMessageBox.question(
+                    self,
+                    "Thư mục ảnh trống hoặc không tồn tại",
+                    f"Thư mục ảnh đã chọn:\n{s.image_folder}\nhiện không tồn tại hoặc không có file ảnh hợp lệ.\n\n"
+                    "Bạn có muốn tiếp tục gửi CHỈ tin nhắn chữ (không kèm ảnh) không?",
+                )
+                if ans_img != QMessageBox.StandardButton.Yes:
+                    return
         if s.enable_label and not s.dry_run:
             if not s.label_name:
                 ans = QMessageBox.question(
@@ -1935,7 +2378,9 @@ class MainWindow(QMainWindow):
         self._ok_count = 0
         self._fail_count = 0
         self.lbl_kpi.setText("Thành công: 0 | Thất bại: 0")
+        self.progress_bar.setMaximum(100)
         self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%p%")
         self._is_paused = False
         self.btn_pause.setText("⏸ Tạm dừng")
 
@@ -1945,6 +2390,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.setEnabled(True)
         self.btn_skip_wait.setEnabled(True)
         self.btn_stop.setEnabled(True)
+        self._set_data_controls_enabled(False)
 
         self.worker = CampaignWorkerThread(
             customers=list(self.customers),
@@ -1977,6 +2423,7 @@ class MainWindow(QMainWindow):
             self.btn_pause.setEnabled(False)
             self.btn_skip_wait.setEnabled(False)
             self.btn_stop.setEnabled(False)
+            self._set_data_controls_enabled(True)
             self._update_resume_banner()
 
     def _on_toggle_pause(self) -> None:
@@ -2047,13 +2494,18 @@ class MainWindow(QMainWindow):
             self.tbl_results.setItem(r, c, it)
         self.tbl_results.scrollToBottom()
 
-        # Sync live Giới tính (col 2) & Trạng thái (col 7) back into Panel 1 customer table
+        # Sync live Tên, Giới tính (col 2), Tên gợi nhớ (col 6) & Trạng thái (col 7) back into Panel 1 table
         if 0 <= row_idx < self.tbl_customers.rowCount():
             if 0 <= row_idx < len(self.customers):
                 cust_obj = self.customers[row_idx]
                 g_item = self.tbl_customers.item(row_idx, 2)
                 if g_item is not None:
                     g_item.setText(format_gender_display(getattr(cust_obj, "gender", ""), cust_obj.salutation))
+                if cust_obj.is_valid:
+                    al_item = self.tbl_customers.item(row_idx, 6)
+                    if al_item is not None:
+                        alias_fmt = ensure_phone_in_alias_template(self.cmb_alias_fmt.currentText())
+                        al_item.setText(cust_obj.format_alias(alias_fmt))
             st_item = self.tbl_customers.item(row_idx, 7)
             if st_item is not None:
                 st_item.setText(row.msg_status)
@@ -2066,6 +2518,8 @@ class MainWindow(QMainWindow):
                 else:
                     st_item.setBackground(QColor("#FFFAEB"))
                     st_item.setForeground(QColor("#B54708"))
+        if "chặn người lạ" in low:
+            self._refresh_blocked_count_button()
 
     def _on_worker_progress(self, done: int, total: int) -> None:
         self.progress_bar.setMaximum(max(1, total))
@@ -2081,6 +2535,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.setEnabled(False)
         self.btn_skip_wait.setEnabled(False)
         self.btn_stop.setEnabled(False)
+        self._set_data_controls_enabled(True)
         self.lbl_countdown.setText("Trạng thái: Hoàn tất")
         self._update_resume_banner()
         self._refresh_blocked_count_button()
@@ -2138,13 +2593,21 @@ class MainWindow(QMainWindow):
             if not path:
                 return
             src_name = self.campaign_state.source_name if self.campaign_state else ""
-            out = export_remaining_customers_xlsx(
-                remaining,
-                path,
-                start_row_number=start_row,
-                source_name=src_name,
-                result_rows=self.result_rows or None,
-            )
+            try:
+                out = export_remaining_customers_xlsx(
+                    remaining,
+                    path,
+                    start_row_number=start_row,
+                    source_name=src_name,
+                    result_rows=self.result_rows or None,
+                )
+            except Exception as exc:
+                QMessageBox.critical(
+                    self,
+                    "Lỗi xuất file Excel",
+                    f"Không lưu được file Excel (có thể file đang được mở ở chương trình khác):\n{exc}",
+                )
+                return
             end_row = start_row + len(remaining) - 1
             valid_rem = sum(1 for c in remaining if c.is_valid)
             unit_rem = sum(1 for c in remaining if (c.unit_code or "").strip())
@@ -2162,7 +2625,15 @@ class MainWindow(QMainWindow):
             default_name = str(self.reports_dir / f"Bao_cao_Zalo_{ts}.xlsx")
             path, _ = QFileDialog.getSaveFileName(self, "Lưu báo cáo Excel (đã chạy hết data)", default_name, "Excel (*.xlsx)")
             if path:
-                out = export_report_xlsx(self.result_rows, path)
+                try:
+                    out = export_report_xlsx(self.result_rows, path)
+                except Exception as exc:
+                    QMessageBox.critical(
+                        self,
+                        "Lỗi xuất báo cáo Excel",
+                        f"Không lưu được báo cáo (có thể file đang được mở trong Excel):\n{exc}",
+                    )
+                    return
                 self._append_log(f"Danh sách đã chạy hết 100% — đã xuất báo cáo kết quả Excel: {out}")
                 QMessageBox.information(
                     self,
@@ -2196,21 +2667,37 @@ class MainWindow(QMainWindow):
         default_name = str(self.reports_dir / f"Danh_sach_Chan_Nguoi_La_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx")
         path, _ = QFileDialog.getSaveFileName(self, "Xuất danh sách khách Chặn người lạ", default_name, "Excel (*.xlsx)")
         if path:
-            out = self.store.export_blocked_strangers_report(Path(path))
+            try:
+                out = self.store.export_blocked_strangers_report(Path(path))
+            except Exception as exc:
+                QMessageBox.critical(
+                    self,
+                    "Lỗi xuất file Excel",
+                    f"Không lưu được file danh sách Chặn người lạ (có thể file đang mở trong Excel):\n{exc}",
+                )
+                return
             self._append_log(f"Đã xuất báo cáo {len(records)} SĐT chặn người lạ: {out}")
             QMessageBox.information(self, "Xuất thành công", f"Đã xuất {len(records)} SĐT chặn người lạ:\n{out}")
 
     def _on_export_vcf(self) -> None:
-        if not self.result_rows:
+        ok_rows = [
+            r for r in self.result_rows
+            if "thành công" in (r.msg_status or "").lower() or "giả lập" in (r.msg_status or "").lower()
+        ]
+        if not ok_rows:
             QMessageBox.information(self, "Chưa có kết quả", "Chưa có khách hàng gửi thành công để xuất danh bạ.")
             return
         default_name = str(self.reports_dir / f"Danh_ba_Zalo_{datetime.now().strftime('%Y%m%d_%H%M%S')}.vcf")
         path, _ = QFileDialog.getSaveFileName(self, "Lưu file Danh bạ vCard (.vcf)", default_name, "vCard (*.vcf)")
         if path:
             alias_fmt = self.cmb_alias_fmt.currentText().strip() or "{ho_ten} - {sdt}"
-            out = export_contacts_vcf(self.result_rows, path, alias_template=alias_fmt)
-            self._append_log(f"Đã xuất danh bạ vCard: {out}")
-            QMessageBox.information(self, "Xuất thành công", f"Đã lưu danh bạ:\n{out}")
+            try:
+                out = export_contacts_vcf(ok_rows, path, alias_template=alias_fmt)
+            except Exception as exc:
+                QMessageBox.critical(self, "Lỗi xuất danh bạ", f"Không lưu được file danh bạ .vcf:\n{exc}")
+                return
+            self._append_log(f"Đã xuất danh bạ vCard ({len(ok_rows)} liên hệ): {out}")
+            QMessageBox.information(self, "Xuất thành công", f"Đã lưu {len(ok_rows)} liên hệ vào danh bạ:\n{out}")
 
     def _append_log(self, msg: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -2232,5 +2719,7 @@ class MainWindow(QMainWindow):
             if running_scan:
                 self.exist_scan_thread.stop()
                 self.exist_scan_thread.wait(2500)
+        if self.scan_thread and self.scan_thread.isRunning():
+            self.scan_thread.wait(2500)
         self.store.save_settings(self._collect_settings_from_ui())
         super().closeEvent(event)
