@@ -1,7 +1,7 @@
 {
-  "version": "1.2.1",
-  "released_at": "2026-12-21",
+  "version": "1.2.2",
+  "released_at": "2026-12-27",
   "github_repo": "minhcongval-coder/zalotool",
   "branch": "main",
-  "changelog": "Cập nhật TOOL ZALO CÁ NHÂN phiên bản v1.2.1"
+  "changelog": "v1.2.2: Nâng cấp đọc Excel nhiều sheet & file .xls đời cũ trực tiếp (không cần xlrd/Excel), tự sửa font tiếng Việt, lọc số máy bàn cũ 08/04/03 & số nước ngoài, tách Người liên lạc từ công ty, tự cứu dòng lệch cột; hỗ trợ Zalo khung nhỏ 1 cột, khóa đúng tiến trình Zalo.exe không giật focus/chuột và tự kết nối lại + ngắt an toàn sau 3 lỗi liên tiếp."
 }

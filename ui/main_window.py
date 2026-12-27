@@ -1013,11 +1013,11 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.lbl_alias_preview)
 
         # Safety toggles
-        self.chk_background_mode = QCheckBox("🛡 Chạy ngầm cố định 1 Desktop (không chiếm chuột)")
+        self.chk_background_mode = QCheckBox("🛡 Chạy ngầm độc lập (khung nhỏ / không chiếm chuột & phím)")
         self.chk_background_mode.setStyleSheet("color:#027A48; font-weight:600;")
         self.chk_background_mode.setToolTip(
-            "Chạy độc lập trên Desktop riêng chứa Zalo + Tool: không di chuyển chuột, không bật cửa sổ, "
-            "không làm nhảy khỏi Desktop làm việc của bạn (chỉ cần để Zalo mở bình thường trên Desktop riêng đó)."
+            "Chạy ngầm trực tiếp vào cửa sổ Zalo.exe (hỗ trợ cả Zalo mở khung nhỏ, nằm sau trình duyệt web hoặc Desktop riêng): "
+            "không chiếm chuột, không ảnh hưởng bàn phím khi bạn lướt web làm việc khác."
         )
         self.chk_skip_history = QCheckBox("Bỏ qua SĐT đã gửi trong lịch sử")
         self.chk_skip_friends = QCheckBox("Bỏ qua nếu đã là bạn bè trên Zalo")
@@ -1785,10 +1785,15 @@ class MainWindow(QMainWindow):
                 return
             fname = Path(path).name
             self._set_customers(records, dups, source_name=fname, source_path=str(path), preserve_if_same=True)
+            valid_cnt = sum(1 for r in records if r.is_valid)
+            invalid_cnt = len(records) - valid_cnt
             resume_msg = ""
             if self.campaign_state and self.campaign_state.next_index > 0:
                 resume_msg = f" -> Khôi phục vị trí chạy tiếp tại dòng #{self.campaign_state.next_index + 1}!"
-            self._append_log(f"Đã nhập file '{fname}': {len(records)} dòng (lọc trùng {dups}).{resume_msg}")
+            self._append_log(
+                f"Đã nhập file '{fname}': {len(records)} khách "
+                f"(Hợp lệ: {valid_cnt} | SĐT sai/nước ngoài: {invalid_cnt} | Lọc trùng: {dups}).{resume_msg}"
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Lỗi đọc file", str(exc))
 
@@ -1969,12 +1974,15 @@ class MainWindow(QMainWindow):
             )
             QMessageBox.warning(self, "Kết nối Zalo", f"Không kết nối được Zalo PC:\n{err}")
             return
-        self.lbl_zalo_badge.setText(f"🟢 Đã kết nối Zalo ({info['uia_nodes']} nodes)")
+        sz = info.get("size")
+        mode_tag = "Khung nhỏ" if info.get("compact_mode") else "Toàn khung"
+        sz_txt = f" {sz[0]}x{sz[1]} ({mode_tag})" if sz else ""
+        self.lbl_zalo_badge.setText(f"🟢 Zalo OK ({mode_tag})")
         self.lbl_zalo_badge.setStyleSheet(
             "background:#ECFDF3; color:#027A48; border-radius:12px; padding:4px 10px; font-weight:600; border:none;"
         )
         self._append_log(
-            f"Kết nối Zalo PC OK: HWND={hex(info['hwnd'])}, DPI={info['dpi_scale']}x, UIA={info['uia_nodes']} nodes."
+            f"Kết nối Zalo.exe OK: HWND={hex(info['hwnd'])},{sz_txt}, DPI={info['dpi_scale']}x, UIA={info['uia_nodes']} nodes."
         )
 
     def _update_label_note(self, labels: List[str], from_scan: bool = False) -> None:

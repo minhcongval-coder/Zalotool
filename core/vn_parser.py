@@ -5,12 +5,13 @@ from __future__ import annotations
 import csv
 import io
 import re
+import struct
 import subprocess
 import tempfile
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import openpyxl
 
@@ -70,10 +71,10 @@ SALUTATION_MAP = {
     "bac": "Bác",
     "bạn": "Bạn",
     "ban": "Bạn",
-    "ông": "Ông",
-    "ong": "Ông",
-    "bà": "Bà",
-    "ba": "Bà",
+    "ông": "Anh",
+    "ong": "Anh",
+    "bà": "Chị",
+    "ba": "Chị",
     "mr": "Anh",
     "mr.": "Anh",
     "ms": "Chị",
@@ -89,13 +90,47 @@ PHONE_HEADER_KEYWORDS = (
 ZALO_NAME_HEADER_KEYWORDS = (
     "ten zalo", "tên zalo", "zalo name", "nick zalo", "tai khoan zalo", "tài khoản zalo",
 )
+CONTACT_NAME_HEADER_KEYWORDS = (
+    "nguoi lien lac", "người liên lạc", "nguoi dai dien", "người đại diện",
+    "contact person", "dai dien", "đại diện",
+)
 NAME_HEADER_KEYWORDS = (
     "ho ten", "họ tên", "ho va ten", "họ và tên", "ten khach", "tên khách",
     "khach hang", "khách hàng", "ten", "tên", "name", "fullname", "full name",
     "customer", "nguoi nhan", "người nhận",
 )
-NOTE_HEADER_KEYWORDS = ("ghi chu", "ghi chú", "note", "mo ta", "mô tả", "nhom", "nhóm", "san pham", "sản phẩm")
+NOTE_HEADER_KEYWORDS = (
+    "ghi chu", "ghi chú", "note", "mo ta", "mô tả", "nhom", "nhóm", "san pham", "sản phẩm",
+    "toa nha", "tòa nhà", "thap", "tháp", "block", "phan khu", "phân khu", "du an", "dự án",
+)
 SALUTATION_HEADER_KEYWORDS = ("gioi tinh", "giới tính", "gender", "sex", "danh xung", "danh xưng", "xung ho", "xưng hô")
+
+# Non-customer summary/report/excluded sheet names skipped automatically during multi-sheet Excel imports
+_SKIP_SHEET_NAME_KEYWORDS = (
+    "ket qua phien chay", "ket qua", "bao cao", "thong ke", "da gui",
+    "bi loai", "khong hop le", "so loi", "sdt bo sung", "chan nguoi la",
+    "report", "summary", "log",
+)
+
+# Explicit 2-digit old VN/foreign landline area code format (e.g. '08 3820 7612', '(08) 3865 5784', '04 864 6886', '03 988 771 49')
+_OLD_2DIGIT_AREA_RE = re.compile(r"^\s*(?:\(\s*0[348]\s*\)|0[348][\s.\-]+\d)")
+
+# Street-address / non-phone noise markers preventing accidental phone rescue from address columns
+_ADDRESS_LIKE_RE = re.compile(
+    r"(?:\bphường\b|\bquận\b|\bđường\b|\btphcm\b|\bhà nội\b|\bthành phố\b|\bchung cư\b"
+    r"|\btx\.\b|\btp\.\b|\bkp\d|\btổ\s+\d|\bthôn\b|\bxã\b|\bhuyện\b|\btỉnh\b"
+    r"|\busa\b|\bcanada\b|\baustralia\b|\bamerica\b|\bcalifornia\b|\bsingapore\b"
+    r"|\bhong\s*kong\b|\bjapan\b|\bkorea\b|\bfrance\b|\bgermany\b|\bswitzerland\b"
+    r"|\bstreet\b|\broad\b|\bave\b|\bdr\b|\bcir\b|\bblvd\b|\bapt\b|@)",
+    re.IGNORECASE,
+)
+_COMPANY_WORD_RE = re.compile(
+    r"(?:công\s*ty|cong\s*ty|\bcty\b|\btnhh\b|\bmtv\b|cổ\s*phần|co\s*phan|\bcp\b|\bdntn\b"
+    r"|doanh\s*nghiệp|tập\s*đoàn|tổng\s*công\s*ty|văn\s*phòng|đại\s*diện|ngân\s*hàng"
+    r"|\bcorporation\b|\bcorp\.?\b|\bltd\.?\b|\bllc\b|\bjsc\b)",
+    re.IGNORECASE,
+)
+_NON_SALUTATION_GENDER_VALS = {"công ty", "cong ty", "dntn", "văn phòng", "van phong", "vk", "company", "org"}
 
 # Vietnamese legacy font conversion tables (TCVN3/ABC & VNI-Windows -> Unicode NFC)
 _TCVN3_CHAR_MAP = {
@@ -453,9 +488,17 @@ def _clean_text(val: object) -> str:
             return str(int(val))
         return f"{val:.0f}" if val > 1e6 else str(val)
     s = fix_vietnamese_encoding(str(val))
-    # Strip zero-width & invisible chars
-    s = re.sub(r"[\u200b-\u200f\ufeff\xa0]+", " ", s)
+    # Strip control chars (which break Excel XML) and zero-width / invisible chars
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u200b-\u200f\ufeff\xa0]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def _is_company_name(text: str) -> bool:
+    clean = _clean_text(text)
+    if not clean:
+        return False
+    low = clean.lower()
+    return any(mk in low for mk in _COMPANY_NAME_MARKERS) or bool(_COMPANY_WORD_RE.search(clean))
 
 
 def clean_alias_separators(text: str) -> str:
@@ -571,8 +614,20 @@ def normalize_vn_phone(raw_value: object, convert_legacy_11: bool = True) -> Par
     if not raw:
         return ParsedPhone(raw=raw, normalized="", is_valid=False, note="Trống SĐT")
 
-    # Keep only digits and leading +
-    digits = re.sub(r"\D", "", raw)
+    # Reject explicit 2-digit old landline / foreign area-code format (e.g. '08 3820 7612', '(08) 3865 5784', '03 988 771 49')
+    if _OLD_2DIGIT_AREA_RE.match(raw):
+        digits_only = re.sub(r"\D", "", raw)
+        return ParsedPhone(
+            raw=raw,
+            normalized=digits_only,
+            is_valid=False,
+            carrier="",
+            note="Số máy bàn cũ / mã vùng 2 số (08/04/03)",
+        )
+
+    # Strip trailing parenthetical text notes containing letters (e.g. '0903 602 480 (anh Tài)')
+    raw_stripped = re.sub(r"\([^)]*[A-Za-zÀ-ỹ][^)]*\)", " ", raw).strip()
+    digits = re.sub(r"\D", "", raw_stripped)
     if not digits:
         return ParsedPhone(raw=raw, normalized="", is_valid=False, note="Không chứa chữ số")
 
@@ -697,6 +752,8 @@ def parse_vn_name(raw_name: object, explicit_salutation: str = "", default_salut
     s = _clean_text(raw_name)
     # Remove leftover phone numbers or trailing delimiters if dirty
     s = re.sub(r"^[\s\-|,.;:/]+|[\s\-|,.;:/]+$", "", s)
+    # Fix missing space after English title prefixes like 'Mr.Kim Seog Soon' -> 'Mr. Kim Seog Soon'
+    s = re.sub(r"^(Mr|Ms|Mrs)\.([A-Za-zÀ-ỹ])", r"\1. \2", s, flags=re.IGNORECASE)
 
     salutation = ""
     if explicit_salutation:
@@ -708,14 +765,20 @@ def parse_vn_name(raw_name: object, explicit_salutation: str = "", default_salut
             salutation = "Chị"
         elif exp_low in SALUTATION_MAP:
             salutation = SALUTATION_MAP[exp_low]
-        elif exp_clean:
+        elif (
+            exp_clean
+            and exp_low not in _NON_SALUTATION_GENDER_VALS
+            and len(exp_clean) <= 12
+            and not re.search(r"[\d,/@]", exp_clean)
+            and not _ADDRESS_LIKE_RE.search(exp_clean)
+        ):
             salutation = exp_clean
 
     if not s:
         return "", "", salutation or default_salutation
 
     tokens = [t for t in re.split(r"\s+", s) if t]
-    # Detect leading salutation in name like "Anh Nguyễn Văn A" or "Chị Lan"
+    # Detect leading salutation in name like "Anh Nguyễn Văn A", "Ông Hùng", "Mr. Nguyen Dai Dan", or "Chị Lan"
     if tokens:
         first_tok_low = tokens[0].lower()
         if first_tok_low in SALUTATION_MAP and len(tokens) >= 2:
@@ -741,7 +804,13 @@ def parse_vn_name(raw_name: object, explicit_salutation: str = "", default_salut
             titled_tokens.append(tok.upper())
 
     full_name = " ".join(titled_tokens).strip()
-    first_name = titled_tokens[-1] if titled_tokens else ""
+    # For co-owner names like 'Nguyễn Văn Phan - Bà Nguyễn Ngọc Phượng', pick primary (first) owner's given name!
+    if " - " in full_name and not _is_company_name(full_name):
+        primary_part = full_name.split(" - ", 1)[0].strip()
+        primary_toks = [t for t in primary_part.split() if t and t.lower() not in SALUTATION_MAP]
+        first_name = primary_toks[-1] if primary_toks else (titled_tokens[-1] if titled_tokens else "")
+    else:
+        first_name = titled_tokens[-1] if titled_tokens else ""
 
     if not salutation:
         inferred_gender = infer_vn_gender_from_name(full_name)
@@ -907,6 +976,52 @@ def _find_all_phone_header_indices(headers: List[str], exclude: Tuple[Optional[i
     return [-neg_idx for _, neg_idx in ranked]
 
 
+def _is_valid_salutation_cell(val: object) -> bool:
+    s = _clean_text(val).lower()
+    return bool(s) and s in SALUTATION_MAP
+
+
+def _is_safe_phone_rescue_cell(val: object) -> bool:
+    s = _clean_text(val)
+    if not s or len(s) > 48:
+        return False
+    if _ADDRESS_LIKE_RE.search(s):
+        return False
+    return True
+
+
+def _is_skip_sheet_name(sheet_name: str) -> bool:
+    norm = _strip_accents_lower(_clean_text(sheet_name))
+    return any(kw in norm for kw in _SKIP_SHEET_NAME_KEYWORDS)
+
+
+def _sheet_has_named_structure(rows: List[List[object]]) -> bool:
+    """Return True if a worksheet looks like a customer table (has headers or >=2 cols with names + phones)."""
+    non_empty = [r for r in rows if any(_clean_text(c) for c in r)]
+    if not non_empty:
+        return False
+    for idx in range(min(5, len(non_empty))):
+        cand = [_clean_text(c) for c in non_empty[idx]]
+        if any(normalize_vn_phone(c).is_valid for c in cand):
+            break
+        zn = _match_header_index(cand, ZALO_NAME_HEADER_KEYWORDS)
+        ps = _find_all_phone_header_indices(cand, exclude=(zn,))
+        p0 = ps[0] if ps else None
+        nm = _match_header_index(cand, NAME_HEADER_KEYWORDS, exclude=(p0, zn, *ps[1:]))
+        if nm is not None or (p0 is not None and len([c for c in cand if c]) >= 2):
+            return True
+    # Headerless check: at least 2 sample rows have >= 2 non-empty cells including alphabetic name text
+    named_rows = 0
+    for r in non_empty[:25]:
+        cells = [_clean_text(c) for c in r if _clean_text(c)]
+        if len(cells) >= 2 and any(
+            re.search(r"[A-Za-zÀ-ỹ]{2,}", c) and not normalize_vn_phone(c).is_valid and "@" not in c
+            for c in cells
+        ):
+            named_rows += 1
+    return named_rows >= max(1, min(3, len(non_empty)))
+
+
 def parse_rows(
     rows: List[List[object]],
     default_salutation: str = "Anh/Chị",
@@ -917,17 +1032,23 @@ def parse_rows(
 
     When single_best_phone=True (default), each customer row selects the single best valid VN mobile phone
     across phone cells/columns (never picking a landline or junk number when a valid VN mobile exists).
+    Also automatically handles:
+    - 'Người liên lạc' / contact-person substitution when 'Họ tên Khách Hàng' is a company
+    - Shifted-left pasted rows (e.g. phone/gender/unit shifted 1 col left on part of a sheet)
+    - Orphan scratch columns beyond the table header (e.g. Col P phone dumps with blank customer cols)
     """
     cleaned_rows = [list(r) for r in rows if any(_clean_text(c) for c in r)]
     if not cleaned_rows:
         return [], 0
 
     header_row_idx: Optional[int] = None
+    max_hdr_col: int = -1
     phone_col: Optional[int] = None
     extra_phone_cols: List[int] = []
     zalo_name_col: Optional[int] = None
     unit_col: Optional[int] = None
     name_col: Optional[int] = None
+    contact_col: Optional[int] = None
     sal_col: Optional[int] = None
     note_col: Optional[int] = None
 
@@ -948,15 +1069,32 @@ def parse_rows(
             exclude=(p_col, zn_col, *p_extras),
         )
         n_col = _match_header_index(cand_row, NAME_HEADER_KEYWORDS, exclude=(p_col, zn_col, u_col, *p_extras))
-        s_col = _match_header_index(cand_row, SALUTATION_HEADER_KEYWORDS, exclude=(p_col, zn_col, u_col, n_col, *p_extras))
-        nt_col = _match_header_index(cand_row, NOTE_HEADER_KEYWORDS, exclude=(p_col, zn_col, u_col, n_col, s_col, *p_extras))
+        ct_col = _match_header_index(
+            cand_row,
+            CONTACT_NAME_HEADER_KEYWORDS,
+            exclude=(p_col, zn_col, u_col, n_col, *p_extras),
+        )
+        if n_col is None and ct_col is not None:
+            n_col, ct_col = ct_col, None
+        s_col = _match_header_index(
+            cand_row,
+            SALUTATION_HEADER_KEYWORDS,
+            exclude=(p_col, zn_col, u_col, n_col, ct_col, *p_extras),
+        )
+        nt_col = _match_header_index(
+            cand_row,
+            NOTE_HEADER_KEYWORDS,
+            exclude=(p_col, zn_col, u_col, n_col, ct_col, s_col, *p_extras),
+        )
 
         if p_col is not None or n_col is not None or u_col is not None or zn_col is not None:
-            matched_cnt = sum(x is not None for x in (p_col, zn_col, u_col, n_col, s_col, nt_col))
+            matched_cnt = sum(x is not None for x in (p_col, zn_col, u_col, n_col, ct_col, s_col, nt_col))
             if idx == 0 or p_col is not None or matched_cnt >= 2:
                 header_row_idx = idx
-                phone_col, extra_phone_cols, zalo_name_col, unit_col, name_col, sal_col, note_col = (
-                    p_col, p_extras, zn_col, u_col, n_col, s_col, nt_col
+                non_empty_hdr_idxs = [i for i, h in enumerate(cand_row) if h]
+                max_hdr_col = max(non_empty_hdr_idxs) if non_empty_hdr_idxs else (len(cand_row) - 1)
+                phone_col, extra_phone_cols, zalo_name_col, unit_col, name_col, contact_col, sal_col, note_col = (
+                    p_col, p_extras, zn_col, u_col, n_col, ct_col, s_col, nt_col
                 )
                 break
 
@@ -971,7 +1109,7 @@ def parse_rows(
             note_col = _match_header_index(
                 [_clean_text(c) for c in cleaned_rows[header_row_idx]],
                 NOTE_HEADER_KEYWORDS,
-                exclude=(phone_col, zalo_name_col, unit_col, name_col, sal_col, *extra_phone_cols),
+                exclude=(phone_col, zalo_name_col, unit_col, name_col, contact_col, sal_col, *extra_phone_cols),
             )
 
     if phone_col is None:
@@ -989,6 +1127,11 @@ def parse_rows(
     dup_count = 0
 
     for row in data_rows:
+        # Skip orphan scratch rows where all headered table columns are empty (e.g. Col P phone dumps!)
+        if has_header and max_hdr_col >= 0:
+            if not any(_clean_text(c) for c in row[: max_hdr_col + 1]):
+                continue
+
         # Single-column mixed text fallback (e.g. "Nguyễn Văn A - 0912345678")
         if phone_col is None or (len(row) == 1):
             line = " ".join(_clean_text(c) for c in row if _clean_text(c))
@@ -1004,24 +1147,125 @@ def parse_rows(
 
         raw_phone = row[phone_col] if phone_col < len(row) else ""
         raw_name = row[name_col] if (name_col is not None and name_col < len(row)) else ""
+        raw_contact = row[contact_col] if (contact_col is not None and contact_col < len(row)) else ""
         raw_zname = row[zalo_name_col] if (zalo_name_col is not None and zalo_name_col < len(row)) else ""
         raw_unit = row[unit_col] if (unit_col is not None and unit_col < len(row)) else ""
         raw_note = row[note_col] if (note_col is not None and note_col < len(row)) else ""
         raw_sal = row[sal_col] if (sal_col is not None and sal_col < len(row)) else ""
 
+        # Detect rows shifted left by 1 column (e.g. pasted from a 12-col sheet without 'Họ tên' into a 13-col sheet!)
+        shifted_left = False
+        if (
+            has_header
+            and sal_col is not None
+            and sal_col >= 1
+            and not _is_valid_salutation_cell(raw_sal)
+            and _clean_text(raw_sal).lower() not in _NON_SALUTATION_GENDER_VALS
+            and (sal_col - 1) < len(row)
+            and (
+                _is_valid_salutation_cell(row[sal_col - 1])
+                or _clean_text(row[sal_col - 1]).lower() in _NON_SALUTATION_GENDER_VALS
+            )
+        ):
+            raw_sal = row[sal_col - 1]
+            if contact_col == sal_col - 1:
+                raw_contact = ""
+            # Check if phone_col is empty OR non-phone (e.g. email shifted into phone_col!) while phone_col-1 has phone
+            raw_p_str = _clean_text(raw_phone)
+            if (
+                phone_col >= 1
+                and (phone_col - 1) < len(row)
+                and (not raw_p_str or "@" in raw_p_str or not extract_vn_phones(raw_phone))
+                and _is_safe_phone_rescue_cell(row[phone_col - 1])
+            ):
+                shifted_left = True
+                raw_phone = row[phone_col - 1]
+            if shifted_left:
+                if unit_col is not None and unit_col >= 1 and (unit_col - 1) < len(row):
+                    left_unit = _clean_unit_code(row[unit_col - 1])
+                    if left_unit and _looks_like_unit_code(left_unit):
+                        raw_unit = row[unit_col - 1]
+                if note_col is not None and note_col >= 1 and (note_col - 1) < len(row):
+                    left_note = _clean_text(row[note_col - 1])
+                    if left_note and not _looks_like_unit_code(left_note):
+                        raw_note = row[note_col - 1]
+
+        # Guard against a float area (e.g. 89.59 m2) shifted into 'Mã căn' when left neighbor holds real unit code (e.g. 'T3-0801')
+        if (
+            has_header
+            and isinstance(raw_unit, float)
+            and unit_col is not None
+            and unit_col >= 1
+            and (unit_col - 1) < len(row)
+        ):
+            left_u = _clean_unit_code(row[unit_col - 1])
+            if left_u and re.search(r"[A-Za-z]", left_u) and _looks_like_unit_code(left_u):
+                raw_unit = row[unit_col - 1]
+                if note_col == unit_col - 1:
+                    raw_note = ""
+
+        # If 'Họ tên Khách Hàng' is empty or a company name while 'Người liên lạc' has a real person's name,
+        # use the real contact person as the customer name and preserve the company in 'Ghi chú'!
+        clean_name_txt = _clean_text(raw_name)
+        clean_contact_txt = _clean_text(raw_contact)
+        clean_sal_txt = _clean_text(raw_sal)
+        is_comp_gender = clean_sal_txt.lower() in (_NON_SALUTATION_GENDER_VALS - {"vk"})
+        if clean_contact_txt and not _is_valid_salutation_cell(clean_contact_txt):
+            is_comp_row = (
+                not clean_name_txt
+                or _is_company_name(clean_name_txt)
+                or is_comp_gender
+            )
+            if (
+                is_comp_row
+                and clean_contact_txt.lower() != clean_name_txt.lower()
+                and not _is_company_name(clean_contact_txt)
+                and not _ADDRESS_LIKE_RE.search(clean_contact_txt)
+            ):
+                if clean_name_txt:
+                    comp_tag = f"Cty: {clean_name_txt}"
+                    note_txt = _clean_text(raw_note)
+                    raw_note = f"{note_txt} | {comp_tag}" if (note_txt and comp_tag.lower() not in note_txt.lower()) else (note_txt or comp_tag)
+                raw_name = clean_contact_txt
+                if is_comp_gender:
+                    raw_sal = ""
+
         # Collect candidates from primary + secondary phone columns (e.g. SĐT 1 / SĐT 2 / Di động)
         all_candidates: List[ParsedPhone] = []
         seen_cand_nums = set()
-        for pcol in [phone_col] + list(extra_phone_cols):
-            if pcol is None or pcol >= len(row):
-                continue
-            cell_val = row[pcol]
-            if not _clean_text(cell_val):
-                continue
-            for cand in extract_vn_phones(cell_val):
+        if shifted_left and _clean_text(raw_phone):
+            for cand in extract_vn_phones(raw_phone):
                 if cand.is_valid and cand.normalized not in seen_cand_nums:
                     seen_cand_nums.add(cand.normalized)
                     all_candidates.append(cand)
+        if not all_candidates:
+            for pcol in [phone_col] + list(extra_phone_cols):
+                if pcol is None or pcol >= len(row):
+                    continue
+                cell_val = row[pcol]
+                if not _clean_text(cell_val):
+                    continue
+                for cand in extract_vn_phones(cell_val):
+                    if cand.is_valid and cand.normalized not in seen_cand_nums:
+                        seen_cand_nums.add(cand.normalized)
+                        all_candidates.append(cand)
+
+        # Rescue phone from shifted adjacent column (phone_col - 1 / phone_col + 1) when phone_col is blank!
+        if not all_candidates and not _clean_text(raw_phone) and has_header:
+            excluded_rescue = {name_col, contact_col, zalo_name_col, unit_col, sal_col}
+            for neighbor in (phone_col - 1, phone_col + 1):
+                if neighbor is None or neighbor < 0 or neighbor > max_hdr_col or neighbor >= len(row):
+                    continue
+                if neighbor in excluded_rescue:
+                    continue
+                nval = row[neighbor]
+                if not _is_safe_phone_rescue_cell(nval):
+                    continue
+                rescued_n = [p for p in extract_vn_phones(nval) if p.is_valid and len(p.normalized) == 10]
+                if rescued_n:
+                    all_candidates = rescued_n
+                    raw_phone = nval
+                    break
 
         # Rescue phone numbers accidentally typed into the Name column when Phone columns have no valid VN phone
         if not all_candidates and _clean_text(raw_name):
@@ -1077,6 +1321,61 @@ def parse_rows(
             records.append(rec)
 
     return records, dup_count
+
+
+def parse_workbook_sheets(
+    sheets: List[Tuple[str, List[List[object]]]],
+    default_salutation: str = "Anh/Chị",
+    deduplicate: bool = True,
+    single_best_phone: bool = True,
+) -> Tuple[List[CustomerRecord], int]:
+    """Parse multi-sheet Excel workbooks intelligently:
+    - Skips report/summary/excluded sheets ('Kết quả phiên chạy', 'Bị loại', 'SĐT bổ sung', ...) when customer sheets exist.
+    - Prefers structured/named customer sheets over raw single-column phone dumps ('Sheet1').
+    - Deduplicates valid phones cleanly across all sheets (preserving first occurrence with full Name/Mã căn!).
+    """
+    non_empty = [(name, rows) for name, rows in sheets if any(any(_clean_text(c) for c in r) for r in rows)]
+    if not non_empty:
+        return [], 0
+    if len(non_empty) == 1:
+        return parse_rows(
+            non_empty[0][1],
+            default_salutation=default_salutation,
+            deduplicate=deduplicate,
+            single_best_phone=single_best_phone,
+        )
+
+    # Filter out known report/summary/excluded sheets whenever real data sheets exist
+    primary_sheets = [(n, r) for n, r in non_empty if not _is_skip_sheet_name(n)]
+    if not primary_sheets:
+        primary_sheets = [non_empty[0]]
+
+    named_sheets = [(n, r) for n, r in primary_sheets if _sheet_has_named_structure(r)]
+    target_sheets = named_sheets if named_sheets else primary_sheets
+
+    all_records: List[CustomerRecord] = []
+    seen_phones = set()
+    total_dups = 0
+
+    for sheet_name, rows in target_sheets:
+        sheet_recs, sheet_dups = parse_rows(
+            rows,
+            default_salutation=default_salutation,
+            deduplicate=deduplicate,
+            single_best_phone=single_best_phone,
+        )
+        total_dups += sheet_dups
+        for rec in sheet_recs:
+            if deduplicate and rec.is_valid and rec.phone in seen_phones:
+                total_dups += 1
+                continue
+            if rec.is_valid:
+                seen_phones.add(rec.phone)
+            if not rec.note and sheet_name and not re.fullmatch(r"sheet\s*\d+", sheet_name.strip(), re.IGNORECASE):
+                rec.note = sheet_name.strip()
+            all_records.append(rec)
+
+    return all_records, total_dups
 
 
 def parse_free_text_line(
@@ -1184,26 +1483,380 @@ def parse_pasted_text(
     return records, dup
 
 
-def _load_legacy_xls_rows(path: Path) -> List[List[object]]:
-    """Read legacy .xls files via xlrd (if installed), HTML/TSV detection, or Excel COM conversion."""
+def _decode_biff_rk(rk: int) -> float | int:
+    div100 = bool(rk & 0x01)
+    is_int = bool(rk & 0x02)
+    if is_int:
+        val = rk >> 2
+        if rk & 0x80000000:
+            val -= 0x40000000
+        res: float | int = val / 100.0 if div100 else val
+    else:
+        raw = struct.pack("<II", 0, rk & 0xFFFFFFFC)
+        res = struct.unpack("<d", raw)[0]
+        if div100:
+            res /= 100.0
+    if isinstance(res, float) and res.is_integer():
+        return int(res)
+    return res
+
+
+def _read_ole2_workbook_stream(data: bytes) -> bytes:
+    """Extract the 'Workbook' (or 'Book') binary stream from an OLE2 Compound Binary (.xls) file."""
+    if len(data) < 512 or data[:8] != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        raise ValueError("Not an OLE2 .xls file")
+
+    sector_shift = struct.unpack_from("<H", data, 30)[0]
+    mini_sector_shift = struct.unpack_from("<H", data, 32)[0]
+    sector_size = 1 << sector_shift
+    mini_sector_size = 1 << mini_sector_shift
+
+    first_dir_sec = struct.unpack_from("<I", data, 48)[0]
+    mini_cutoff = struct.unpack_from("<I", data, 56)[0]
+    first_minifat_sec = struct.unpack_from("<I", data, 60)[0]
+    num_minifat_secs = struct.unpack_from("<I", data, 64)[0]
+    first_difat_sec = struct.unpack_from("<I", data, 68)[0]
+    num_difat_secs = struct.unpack_from("<I", data, 72)[0]
+
+    def sec_off(sid: int) -> int:
+        return (sid + 1) * sector_size
+
+    fat_sids = [s for s in struct.unpack_from("<109I", data, 76) if s < 0xFFFFFFFC]
+    difat_sid = first_difat_sec
+    for _ in range(num_difat_secs):
+        if difat_sid >= 0xFFFFFFFC:
+            break
+        off = sec_off(difat_sid)
+        entries_per_sec = sector_size // 4 - 1
+        if off + sector_size > len(data):
+            break
+        sids = struct.unpack_from(f"<{entries_per_sec}I", data, off)
+        fat_sids.extend(s for s in sids if s < 0xFFFFFFFC)
+        difat_sid = struct.unpack_from("<I", data, off + entries_per_sec * 4)[0]
+
+    fat: List[int] = []
+    per_sec = sector_size // 4
+    for fsid in fat_sids:
+        off = sec_off(fsid)
+        if off + sector_size <= len(data):
+            fat.extend(struct.unpack_from(f"<{per_sec}I", data, off))
+
+    def read_chain(start_sid: int) -> bytes:
+        out = bytearray()
+        sid = start_sid
+        visited = set()
+        while sid < 0xFFFFFFFC and sid not in visited and sid < len(fat):
+            visited.add(sid)
+            off = sec_off(sid)
+            out.extend(data[off : off + sector_size])
+            sid = fat[sid]
+        return bytes(out)
+
+    dir_bytes = read_chain(first_dir_sec)
+    root_start = 0xFFFFFFFE
+    root_size = 0
+    found_entry = None
+    for i in range(0, len(dir_bytes), 128):
+        entry = dir_bytes[i : i + 128]
+        if len(entry) < 128:
+            break
+        name_len = struct.unpack_from("<H", entry, 64)[0]
+        obj_type = entry[66]
+        if obj_type == 0 or name_len < 2 or name_len > 64:
+            continue
+        name = entry[: name_len - 2].decode("utf-16le", errors="ignore")
+        start_sid = struct.unpack_from("<I", entry, 116)[0]
+        stream_size = struct.unpack_from("<Q", entry, 120)[0]
+        if sector_size == 512:
+            stream_size &= 0xFFFFFFFF
+        if obj_type == 5:
+            root_start, root_size = start_sid, stream_size
+        elif obj_type == 2 and name.lower() in ("workbook", "book"):
+            found_entry = (start_sid, stream_size)
+
+    if found_entry is None:
+        raise ValueError("Workbook stream not found in .xls file")
+
+    wb_start, wb_size = found_entry
+    if wb_size >= mini_cutoff:
+        return read_chain(wb_start)[:wb_size]
+
+    mini_stream = read_chain(root_start)[:root_size]
+    minifat_bytes = read_chain(first_minifat_sec)[: num_minifat_secs * sector_size]
+    minifat = list(struct.unpack_from(f"<{len(minifat_bytes) // 4}I", minifat_bytes, 0))
+    out = bytearray()
+    sid = wb_start
+    visited = set()
+    while sid < 0xFFFFFFFC and sid not in visited and sid < len(minifat):
+        visited.add(sid)
+        off = sid * mini_sector_size
+        out.extend(mini_stream[off : off + mini_sector_size])
+        sid = minifat[sid]
+    return bytes(out)[:wb_size]
+
+
+def _parse_biff8_sst(records: List[Tuple[int, bytes]]) -> List[str]:
+    """Decode BIFF8 Shared String Table (SST + CONTINUE records) into Python strings."""
+    if not records or len(records[0][1]) < 8:
+        return []
+    _total, unique_count = struct.unpack_from("<II", records[0][1], 0)
+    chunks = [records[0][1]] + [d for _, d in records[1:]]
+    ci = 0
+    pos = 8
+
+    def take_bytes(n: int) -> bytes:
+        nonlocal ci, pos
+        out = bytearray()
+        while len(out) < n and ci < len(chunks):
+            avail = len(chunks[ci]) - pos
+            take = min(n - len(out), avail)
+            out.extend(chunks[ci][pos : pos + take])
+            pos += take
+            if pos >= len(chunks[ci]):
+                ci += 1
+                pos = 0
+        return bytes(out)
+
+    def skip_bytes(n: int) -> None:
+        nonlocal ci, pos
+        rem = n
+        while rem > 0 and ci < len(chunks):
+            avail = len(chunks[ci]) - pos
+            if rem < avail:
+                pos += rem
+                return
+            rem -= avail
+            ci += 1
+            pos = 0
+
+    strings: List[str] = []
+    for _ in range(unique_count):
+        if ci >= len(chunks):
+            break
+        if pos >= len(chunks[ci]):
+            ci += 1
+            pos = 0
+            if ci >= len(chunks):
+                break
+        hdr = take_bytes(3)
+        if len(hdr) < 3:
+            break
+        cch, flags = struct.unpack_from("<HB", hdr, 0)
+        is_u16 = bool(flags & 0x01)
+        has_ext = bool(flags & 0x04)
+        has_rich = bool(flags & 0x08)
+        rt_runs = struct.unpack("<H", take_bytes(2))[0] if has_rich else 0
+        ext_sz = struct.unpack("<I", take_bytes(4))[0] if has_ext else 0
+
+        parts: List[str] = []
+        rem_chars = cch
+        while rem_chars > 0 and ci < len(chunks):
+            if pos >= len(chunks[ci]):
+                ci += 1
+                pos = 0
+                if ci >= len(chunks):
+                    break
+                cont_flag = chunks[ci][pos]
+                pos += 1
+                is_u16 = bool(cont_flag & 0x01)
+            bpc = 2 if is_u16 else 1
+            avail_chars = (len(chunks[ci]) - pos) // bpc
+            if avail_chars <= 0:
+                ci += 1
+                pos = 0
+                if ci < len(chunks):
+                    cont_flag = chunks[ci][pos]
+                    pos += 1
+                    is_u16 = bool(cont_flag & 0x01)
+                continue
+            take = min(rem_chars, avail_chars)
+            raw = chunks[ci][pos : pos + take * bpc]
+            pos += take * bpc
+            parts.append(raw.decode("utf-16le" if is_u16 else "latin1", errors="replace"))
+            rem_chars -= take
+
+        if rt_runs:
+            skip_bytes(rt_runs * 4)
+        if ext_sz:
+            skip_bytes(ext_sz)
+        strings.append("".join(parts))
+
+    return strings
+
+
+def _read_xls_biff8_sheets(path: Path) -> List[Tuple[str, List[List[object]]]]:
+    """Zero-dependency pure-Python BIFF8 (.xls) reader supporting ALL worksheets cleanly and fast."""
+    wb_stream = _read_ole2_workbook_stream(path.read_bytes())
+    pos = 0
+    n = len(wb_stream)
+    codepage = 1252
+    sheets_meta: List[Tuple[int, int, str]] = []
+    sst: List[str] = []
+
+    while pos + 4 <= n:
+        rec_id, rec_len = struct.unpack_from("<HH", wb_stream, pos)
+        pos += 4
+        rec_data = wb_stream[pos : pos + rec_len]
+        pos += rec_len
+
+        if rec_id == 0x0042 and len(rec_data) >= 2:  # CODEPAGE
+            codepage = struct.unpack_from("<H", rec_data, 0)[0]
+        elif rec_id == 0x0085 and len(rec_data) >= 8:  # BOUNDSHEET
+            sheet_off, _vis, sheet_type = struct.unpack_from("<IBB", rec_data, 0)
+            cch = rec_data[6]
+            flags = rec_data[7]
+            if flags & 0x01:
+                sname = rec_data[8 : 8 + cch * 2].decode("utf-16le", errors="replace")
+            else:
+                sname = rec_data[8 : 8 + cch].decode("latin1", errors="replace")
+            sheets_meta.append((sheet_off, sheet_type, sname))
+        elif rec_id == 0x00FC:  # SST
+            sst_recs = [(rec_id, rec_data)]
+            while pos + 4 <= n:
+                nid, nlen = struct.unpack_from("<HH", wb_stream, pos)
+                if nid != 0x003C:
+                    break
+                pos += 4
+                sst_recs.append((nid, wb_stream[pos : pos + nlen]))
+                pos += nlen
+            sst = _parse_biff8_sst(sst_recs)
+        elif rec_id == 0x000A:  # EOF globals
+            break
+
+    cp_name = {1252: "cp1252", 1258: "cp1258", 1200: "utf-16le"}.get(codepage, "cp1252")
+    out_sheets: List[Tuple[str, List[List[object]]]] = []
+
+    for sheet_off, sheet_type, sname in sheets_meta:
+        if sheet_type != 0:
+            continue
+        cells: Dict[Tuple[int, int], object] = {}
+        max_r = -1
+        max_c = -1
+        p = sheet_off
+        pending_formula_rc: Optional[Tuple[int, int]] = None
+        bof_depth = 0
+
+        while p + 4 <= n:
+            rid, rlen = struct.unpack_from("<HH", wb_stream, p)
+            p += 4
+            rdata = wb_stream[p : p + rlen]
+            p += rlen
+
+            if rid == 0x0809:
+                bof_depth += 1
+                continue
+            if rid == 0x000A:
+                bof_depth -= 1
+                if bof_depth <= 0:
+                    break
+                continue
+            if bof_depth > 1:
+                continue
+
+            if rid == 0x00FD and len(rdata) >= 10:  # LABELSST
+                r, c, _xf, idx = struct.unpack_from("<HHHI", rdata, 0)
+                cells[(r, c)] = sst[idx] if idx < len(sst) else ""
+                max_r, max_c = max(max_r, r), max(max_c, c)
+            elif rid == 0x0204 and len(rdata) >= 9:  # LABEL
+                r, c, _xf, cch = struct.unpack_from("<HHHH", rdata, 0)
+                flags = rdata[8]
+                val = (
+                    rdata[9 : 9 + cch * 2].decode("utf-16le", errors="replace")
+                    if (flags & 0x01)
+                    else rdata[9 : 9 + cch].decode(cp_name, errors="replace")
+                )
+                cells[(r, c)] = val
+                max_r, max_c = max(max_r, r), max(max_c, c)
+            elif rid == 0x0203 and len(rdata) >= 14:  # NUMBER
+                r, c, _xf = struct.unpack_from("<HHH", rdata, 0)
+                num = struct.unpack_from("<d", rdata, 6)[0]
+                cells[(r, c)] = int(num) if num.is_integer() else num
+                max_r, max_c = max(max_r, r), max(max_c, c)
+            elif rid == 0x027E and len(rdata) >= 10:  # RK
+                r, c, _xf, rk = struct.unpack_from("<HHHI", rdata, 0)
+                cells[(r, c)] = _decode_biff_rk(rk)
+                max_r, max_c = max(max_r, r), max(max_c, c)
+            elif rid == 0x00BD and len(rdata) >= 6:  # MULRK
+                r, col_first = struct.unpack_from("<HH", rdata, 0)
+                col_last = struct.unpack_from("<H", rdata, len(rdata) - 2)[0]
+                off = 4
+                for c in range(col_first, col_last + 1):
+                    if off + 6 > len(rdata) - 2:
+                        break
+                    _xf, rk = struct.unpack_from("<HI", rdata, off)
+                    off += 6
+                    cells[(r, c)] = _decode_biff_rk(rk)
+                    max_r, max_c = max(max_r, r), max(max_c, c)
+            elif rid == 0x0006 and len(rdata) >= 14:  # FORMULA
+                r, c, _xf = struct.unpack_from("<HHH", rdata, 0)
+                res_bytes = rdata[6:14]
+                if res_bytes[6] == 0xFF and res_bytes[7] == 0xFF:
+                    if res_bytes[0] == 0:
+                        pending_formula_rc = (r, c)
+                    elif res_bytes[0] == 1:
+                        cells[(r, c)] = bool(res_bytes[2])
+                        max_r, max_c = max(max_r, r), max(max_c, c)
+                else:
+                    num = struct.unpack("<d", res_bytes)[0]
+                    cells[(r, c)] = int(num) if num.is_integer() else num
+                    max_r, max_c = max(max_r, r), max(max_c, c)
+            elif rid == 0x0207 and pending_formula_rc is not None and len(rdata) >= 3:  # STRING
+                r, c = pending_formula_rc
+                pending_formula_rc = None
+                cch, flags = struct.unpack_from("<HB", rdata, 0)
+                val = (
+                    rdata[3 : 3 + cch * 2].decode("utf-16le", errors="replace")
+                    if (flags & 0x01)
+                    else rdata[3 : 3 + cch].decode(cp_name, errors="replace")
+                )
+                cells[(r, c)] = val
+                max_r, max_c = max(max_r, r), max(max_c, c)
+            else:
+                if rid != 0x04BC:
+                    pending_formula_rc = None
+
+        rows: List[List[object]] = []
+        if max_r >= 0 and max_c >= 0:
+            for r in range(max_r + 1):
+                row = [cells.get((r, c), "") for c in range(max_c + 1)]
+                if any(v != "" for v in row):
+                    rows.append(row)
+        out_sheets.append((sname, rows))
+
+    return out_sheets
+
+
+def _load_legacy_xls_sheets(path: Path) -> List[Tuple[str, List[List[object]]]]:
+    """Read ALL sheets of legacy .xls files via xlrd, built-in pure-Python BIFF8 reader, TSV, or Excel COM."""
     # 1. Try xlrd if installed
     try:
         import xlrd  # type: ignore
 
         wb = xlrd.open_workbook(str(path))
-        ws = wb.sheet_by_index(0)
-        return [[ws.cell_value(r, c) for c in range(ws.ncols)] for r in range(ws.nrows)]
+        return [
+            (ws.name, [[ws.cell_value(r, c) for c in range(ws.ncols)] for r in range(ws.nrows)])
+            for ws in wb.sheets()
+        ]
     except ImportError:
         pass
+    except Exception:
+        pass
 
-    # 2. Check if .xls is actually an HTML/TSV text export
+    # 2. Check if .xls is OLE2 binary -> use fast built-in zero-dependency BIFF8 reader!
     head = path.read_bytes()[:512]
-    if not head.startswith(b"\xd0\xcf\x11\xe0"):
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        try:
+            sheets = _read_xls_biff8_sheets(path)
+            if sheets:
+                return sheets
+        except Exception:
+            pass
+    else:
         text = path.read_text(encoding="utf-8", errors="replace")
         if "\t" in text:
-            return [r for r in csv.reader(io.StringIO(text), delimiter="\t")]
+            return [("Sheet1", [r for r in csv.reader(io.StringIO(text), delimiter="\t")])]
 
-    # 3. Try converting via installed Microsoft Excel COM on Windows
+    # 3. Fallback: convert via installed Microsoft Excel COM on Windows
     with tempfile.TemporaryDirectory() as tmp:
         tmp_xlsx = Path(tmp) / "converted.xlsx"
         ps_script = (
@@ -1225,17 +1878,25 @@ def _load_legacy_xls_rows(path: Path) -> List[List[object]]:
             if proc.returncode == 0 and tmp_xlsx.exists():
                 wb = openpyxl.load_workbook(tmp_xlsx, read_only=True, data_only=True)
                 try:
-                    ws = wb.active
-                    return [list(row) for row in ws.iter_rows(values_only=True)]
+                    return [(name, [list(row) for row in wb[name].iter_rows(values_only=True)]) for name in wb.sheetnames]
                 finally:
                     wb.close()
         except Exception:
             pass
 
     raise ValueError(
-        "File .xls đời cũ (Excel 97-2003) chưa đọc trực tiếp được (thiếu thư viện xlrd hoặc Excel). "
-        "Hãy mở file bằng Excel rồi chọn 'Save As -> .xlsx' hoặc cài thêm 'pip install xlrd'."
+        "File .xls đời cũ (Excel 97-2003) chưa đọc trực tiếp được. "
+        "Hãy mở file bằng Excel rồi chọn 'Save As -> .xlsx' hoặc kiểm tra file có bị đặt mật khẩu không."
     )
+
+
+def _load_legacy_xls_rows(path: Path) -> List[List[object]]:
+    """Backward-compatible helper returning rows of the first non-empty sheet of an .xls file."""
+    sheets = _load_legacy_xls_sheets(path)
+    for _, rows in sheets:
+        if rows:
+            return rows
+    return []
 
 
 def load_customer_file(
@@ -1243,24 +1904,26 @@ def load_customer_file(
     default_salutation: str = "Anh/Chị",
     deduplicate: bool = True,
 ) -> Tuple[List[CustomerRecord], int]:
-    """Load customer data from .xlsx, .xlsm, .xls, .csv, or .txt."""
+    """Load customer data from .xlsx, .xlsm, .xls (all sheets!), .csv, or .txt."""
     path = Path(file_path)
     if not path.exists():
         raise FileNotFoundError(f"Không tìm thấy file: {path}")
 
     ext = path.suffix.lower()
     if ext == ".xls":
-        rows = _load_legacy_xls_rows(path)
-        return parse_rows(rows, default_salutation=default_salutation, deduplicate=deduplicate)
+        sheets = _load_legacy_xls_sheets(path)
+        return parse_workbook_sheets(sheets, default_salutation=default_salutation, deduplicate=deduplicate)
 
     if ext in (".xlsx", ".xlsm"):
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
         try:
-            ws = wb.active
-            rows = [list(row) for row in ws.iter_rows(values_only=True)]
+            sheets = [
+                (sname, [list(row) for row in wb[sname].iter_rows(values_only=True)])
+                for sname in wb.sheetnames
+            ]
         finally:
             wb.close()
-        return parse_rows(rows, default_salutation=default_salutation, deduplicate=deduplicate)
+        return parse_workbook_sheets(sheets, default_salutation=default_salutation, deduplicate=deduplicate)
 
     if ext in (".csv", ".tsv", ".txt"):
         raw_bytes = path.read_bytes()

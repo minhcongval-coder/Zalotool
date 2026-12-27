@@ -43,10 +43,13 @@ from core.win32_input import (
     ensure_window_visible_no_activate,
     find_render_child_hwnd,
     find_zalo_hwnd,
+    get_clipboard_sequence_number,
     get_clipboard_text,
     get_dpi_scale,
     get_foreground_window,
+    get_window_normal_rect,
     get_window_rect,
+    is_zalo_process_hwnd,
     move_cursor,
     paste_text,
     press_key,
@@ -325,6 +328,7 @@ class ZaloDriver:
     SEND_BTN_GLYPH = "\ued1f"    # Sent-msg_24_Line (send-msg-btn)
     CLOSE_PREVIEW_GLYPHS = ("\uea9f", "\ueaa1", "\uea9e", "\ueaa0")  # Close_24_Line, fa-close, close_18, close_24
     MODAL_BACK_GLYPHS = ("\ueab6", "\ueab7", "\uea7a", "\uea7b", "\uec4a", "\ue993", "\ueb07")
+    COMPACT_BACK_GLYPH = "\uec06"  # Compact 1-pane #header Back button to uncover sidebarNav/conversationListId
     VN_TEXT_PHONE_RE = re.compile(r"(?<!\d)(?:\+?84|0)[\s.\-]*\d{2,3}[\s.\-]*\d{3}[\s.\-]*\d{3,4}(?!\d)")
     # Zalo 26.x edit/pencil icon font glyphs (Edit_1_24_Line=\ueaee, icon-outline-edit=\uebc4, etc.)
     EDIT_ALIAS_GLYPHS = (
@@ -487,27 +491,46 @@ class ZaloDriver:
         self._win_ctrl = None
 
     def _find_zalo_window_control(self) -> Optional[uia.WindowControl]:
+        """Strictly locate the real Zalo.exe main window — NEVER Chrome/Edge/IDE tabs with 'Zalo' in title!"""
         for attempt in range(2):
             try:
+                # Tier 0: Process-verified HWND lookup (handles minimized, small, and behind-browser Zalo.exe!)
+                hwnd = find_zalo_hwnd()
+                if hwnd:
+                    try:
+                        ctrl = uia.ControlFromHandle(hwnd)
+                        if ctrl is not None:
+                            return ctrl
+                    except Exception:
+                        pass
+
+                # Tier 1: Direct UIA root scan with strict Zalo.exe process verification
                 root = uia.GetRootControl()
+                best_ctrl = None
+                best_area = -1
                 for child in root.GetChildren():
                     try:
                         cls = child.ClassName or ""
-                        name = child.Name or ""
+                        name = (child.Name or "").strip()
+                        if cls != "Chrome_WidgetWin_1" or "zalo" not in name.lower():
+                            continue
+                        if name.lower() == "shared worker":
+                            continue
+                        ch_hwnd = int(child.NativeWindowHandle or 0)
+                        if not ch_hwnd or not is_zalo_process_hwnd(ch_hwnd):
+                            continue
+                        nl, nt, nr, nb = get_window_normal_rect(ch_hwnd)
                         rect = child.BoundingRectangle
-                        w = rect.width()
-                        h = rect.height()
-                        if cls == "Chrome_WidgetWin_1" and ("zalo" in name.lower()) and w >= 480 and h >= 360:
-                            return child
+                        eff_w = max(nr - nl, rect.width())
+                        eff_h = max(nb - nt, rect.height())
+                        if eff_w >= 360 and eff_h >= 280:
+                            area = eff_w * eff_h
+                            if area > best_area:
+                                best_area = area
+                                best_ctrl = child
                     except Exception:
                         continue
-                # Fallback: match by exact title "Zalo"
-                win = uia.WindowControl(searchDepth=1, Name="Zalo")
-                if win.Exists(0.3, 0.1):
-                    rect = win.BoundingRectangle
-                    if rect.width() >= 480 and rect.height() >= 360:
-                        return win
-                return None
+                return best_ctrl
             except Exception:
                 if attempt == 0:
                     self._win_ctrl = None
@@ -537,19 +560,22 @@ class ZaloDriver:
             pass
 
     def ensure_zalo_ready(self) -> Tuple[int, int, int, int]:
-        """Find or wake Zalo PC window, bring to front, and verify logged-in state."""
+        """Find or wake the real Zalo.exe window (any size, minimized, or behind browser) and verify logged-in state."""
         self._check_abort()
+        # Step 1: Locate real Zalo.exe HWND first (even if minimized/tray!) and silently unminimize behind user's browser
+        zalo_hwnd = find_zalo_hwnd()
+        if zalo_hwnd:
+            if self.background_mode:
+                ensure_window_visible_no_activate(zalo_hwnd)
+            else:
+                bring_window_to_front(zalo_hwnd)
+            self._sleep(0.35)
+
         win = self._find_zalo_window_control()
-        if win is None:
-            # If Zalo is running minimized to System Tray, restore its hidden window first
-            hidden_hwnd = find_zalo_hwnd()
-            if hidden_hwnd:
-                if self.background_mode:
-                    ensure_window_visible_no_activate(hidden_hwnd)
-                else:
-                    bring_window_to_front(hidden_hwnd)
-                self._sleep(0.6)
-                win = self._find_zalo_window_control()
+        if win is None and zalo_hwnd:
+            self._sleep(0.5)
+            win = self._find_zalo_window_control()
+
         if win is None:
             exe = Path(self.zalo_exe_path)
             if exe.exists():
@@ -565,6 +591,9 @@ class ZaloDriver:
                 )
                 for _ in range(32):
                     self._sleep(0.5)
+                    zh = find_zalo_hwnd()
+                    if zh and self.background_mode:
+                        ensure_window_visible_no_activate(zh)
                     win = self._find_zalo_window_control()
                     if win is not None:
                         break
@@ -589,10 +618,11 @@ class ZaloDriver:
             bring_window_to_front(hwnd)
         self._wake_chromium_uia(hwnd)
 
-        # Wait for Zalo cold-start / auto-login splash to finish
+        # Wait for Zalo cold-start / auto-login splash / Chromium UIA tree to be genuinely ready
         shell_snaps: List[UIElementSnapshot] = []
-        for idx in range(28):
-            self._sleep(0.5)
+        ready_confirmed = False
+        for idx in range(24):
+            self._sleep(0.28 if idx < 4 else 0.45)
             if not user32.IsWindow(wintypes.HWND(self._hwnd)):
                 re_win = self._find_zalo_window_control()
                 if re_win is None:
@@ -611,7 +641,7 @@ class ZaloDriver:
                 self._wake_chromium_uia(self._hwnd)
 
             shell_snaps = self._scan_elements(
-                max_nodes=450,
+                max_nodes=550,
                 skip_aids=("conversationListId", "conversationList", "messageView"),
             )
             aids = {s.automation_id for s in shell_snaps if s.automation_id}
@@ -626,13 +656,111 @@ class ZaloDriver:
                 raise ZaloNotLoggedInError("Zalo đang ở màn hình đăng nhập. Vui lòng đăng nhập tài khoản trước!")
             if "loading-page" in aids or "đang đăng nhập" in joined:
                 continue
-            if "contact-search-input" in aids or "tìm kiếm" in joined or "phân loại" in joined:
+            if (
+                {"contact-search-input", "sidebarNav", "main-tab", "header", "chatInput", "chatViewContainer"} & aids
+                or "tìm kiếm" in joined
+                or "phân loại" in joined
+            ):
+                ready_confirmed = True
                 break
 
+        if not ready_confirmed:
+            raise ZaloNotRunningError(
+                "Zalo PC chưa tải xong giao diện hoặc đang bị ẩn không đọc được UIA. Hãy kiểm tra cửa sổ Zalo đang mở!"
+            )
+
         rect = get_window_rect(self._hwnd)
-        if rect[2] <= rect[0] or rect[3] <= rect[1]:
-            raise ZaloNotRunningError("Không đọc được kích thước cửa sổ Zalo PC.")
+        if rect[2] <= rect[0] or rect[3] <= rect[1] or rect[0] <= -16000:
+            raise ZaloNotRunningError("Không đọc được kích thước cửa sổ Zalo PC (cửa sổ đang bị thu nhỏ).")
         return rect
+
+    # ------------------------------------------------------------------
+    # Dynamic Responsive Layout Helpers (Full 2-Pane AND Small/Compact 1-Pane!)
+    # ------------------------------------------------------------------
+    def _is_compact_layout(self) -> bool:
+        """Return True when Zalo PC is in narrow/small 1-pane overlay layout (CSS width < ~900px)."""
+        try:
+            l, _t, r, _b = self._window_rect()
+        except Exception:
+            return False
+        w = max(1, r - l)
+        dpi = max(0.75, float(self._dpi or 1.0))
+        css_w = w / dpi
+        if self._win_ctrl is not None:
+            hdr = self._find_by_automation_id("header", max_depth=26)
+            if hdr is not None and hdr.width > 0:
+                # In 2-pane desktop layout, #header starts after the ~340 CSS px sidebar (rel_x >= ~300*dpi).
+                # In 1-pane compact layout, #header starts right beside the ~70 CSS px blue rail (rel_x <= ~170*dpi)!
+                if (hdr.rect[0] - l) <= int(180 * dpi):
+                    return True
+                if (hdr.rect[0] - l) >= int(260 * dpi):
+                    return False
+        return css_w < 905.0
+
+    def _chat_pane_left(self, l: int, r: int) -> int:
+        """Return the real left X edge of Zalo's chat pane (adapts automatically to small/compact windows!)."""
+        dpi = max(0.75, float(self._dpi or 1.0))
+        if self._win_ctrl is not None:
+            for aid in ("chatViewContainer", "header", "chatInput"):
+                snap = self._find_by_automation_id(aid, max_depth=26)
+                if snap is not None and snap.width > 0 and snap.rect[0] >= l:
+                    return max(l + int(45 * dpi), snap.rect[0] - int(4 * dpi))
+        w = max(1, r - l)
+        if (w / dpi) < 905.0:
+            return l + int(72 * dpi)
+        return l + int(280 * dpi)
+
+    def _sidebar_pane_right(self, l: int, r: int) -> int:
+        """Return the real right X edge of Zalo's sidebar/conversation list (full window width in compact mode!)."""
+        dpi = max(0.75, float(self._dpi or 1.0))
+        if self._win_ctrl is not None:
+            for aid in ("conversationListId", "sidebarNav"):
+                snap = self._find_by_automation_id(aid, max_depth=26)
+                if snap is not None and snap.width > 0 and snap.rect[2] > l:
+                    return min(r, snap.rect[2] + int(12 * dpi))
+        w = max(1, r - l)
+        if (w / dpi) < 905.0:
+            return r
+        return min(r, l + int(460 * dpi))
+
+    def _ensure_compact_sidebar_visible(self) -> bool:
+        """In small 1-pane compact mode, click #header's Back button (\\uec06) silently so sidebarNav is uncovered."""
+        if not self._is_compact_layout():
+            return True
+        if self._win_ctrl is None:
+            return True
+        hdr = self._find_by_automation_id("header", max_depth=26)
+        if hdr is None or hdr.control is None:
+            return True  # Sidebar is already uncovered!
+
+        hdr_snaps = self._scan_from_control(hdr.control, max_nodes=250, max_depth=18)
+        back_btn = next((s for s in hdr_snaps if self.COMPACT_BACK_GLYPH in (s.name or "")), None)
+        if back_btn is None:
+            ava = next((s for s in hdr_snaps if s.automation_id == "ava_chat_box_view"), None)
+            if ava is not None:
+                cands = [
+                    s for s in hdr_snaps
+                    if s is not ava
+                    and s.rect[2] <= ava.rect[0] + int(6 * self._dpi)
+                    and int(12 * self._dpi) <= s.width <= int(72 * self._dpi)
+                    and int(12 * self._dpi) <= s.height <= int(72 * self._dpi)
+                ]
+                if cands:
+                    cands.sort(key=lambda s: s.width * s.height)
+                    back_btn = cands[0]
+
+        if back_btn is None:
+            return False
+
+        def _sidebar_uncovered() -> bool:
+            return self._find_by_automation_id("header", max_depth=24) is None
+
+        if self._use_bg_win32() and back_btn.control is not None:
+            if self._invoke_uia_control(back_btn.control, allow_legacy_default=True):
+                if self._wait_until(_sidebar_uncovered, 0.75, 0.10):
+                    return True
+        self._click_snapshot(back_btn)
+        return self._wait_until(_sidebar_uncovered, 0.75, 0.10)
 
     def _window_rect(self) -> Tuple[int, int, int, int]:
         if self._hwnd:
@@ -675,7 +803,7 @@ class ZaloDriver:
         self,
         root_ctrl,
         max_nodes: int = 900,
-        max_depth: int = 20,
+        max_depth: int = 24,
         region: Optional[Tuple[int, int, int, int]] = None,
         skip_aids: Tuple[str, ...] = (),
     ) -> List[UIElementSnapshot]:
@@ -724,7 +852,7 @@ class ZaloDriver:
     def _scan_elements(
         self,
         max_nodes: int = 700,
-        max_depth: int = 18,
+        max_depth: int = 24,
         region: Optional[Tuple[int, int, int, int]] = None,
         skip_aids: Tuple[str, ...] = (),
     ) -> List[UIElementSnapshot]:
@@ -904,7 +1032,7 @@ class ZaloDriver:
     def _scan_ui(
         self,
         max_nodes: int = 750,
-        max_depth: int = 14,
+        max_depth: int = 24,
         region: Optional[Tuple[int, int, int, int]] = None,
     ) -> List[UIElementSnapshot]:
         """Scan UIA elements while skipping heavy conversation/message lists when unmocked."""
@@ -1086,7 +1214,7 @@ class ZaloDriver:
         return False
 
     def _click_point(self, x: int, y: int, button: str = "left") -> None:
-        """Click (x, y) inside Zalo without moving user's cursor when background_mode is active."""
+        """Click (x, y) inside Zalo without moving user's cursor or activating window when background_mode is active."""
         if self._use_bg_win32():
             bg_click_at(self._hwnd, x, y, button=button)
             return
@@ -1105,7 +1233,7 @@ class ZaloDriver:
                 button == "left"
                 and snap.control is not None
                 and snap.control_type in ("ButtonControl", "MenuItemControl", "HyperlinkControl", "TabItemControl")
-                and self._invoke_uia_control(snap.control)
+                and self._invoke_uia_control(snap.control, allow_legacy_default=True)
             ):
                 return
             cx, cy = snap.center
@@ -1129,15 +1257,20 @@ class ZaloDriver:
         send_hotkey(*vks)
 
     def _with_preserved_clipboard(self, action_fn: Callable[[], None]) -> None:
-        """Run a background clipboard paste on Zalo WITHOUT calling SetForegroundWindow and restore user's clipboard."""
+        """Run a background clipboard paste on Zalo WITHOUT stealing focus and never clobbering user's new Ctrl+C!"""
         prev_clip = get_clipboard_text()
+        seq_after_action = None
         try:
             action_fn()
+            seq_after_action = get_clipboard_sequence_number()
             time.sleep(0.12)
         finally:
             if prev_clip is not None:
                 try:
-                    set_clipboard_text(prev_clip)
+                    # Only restore old clipboard if user did NOT copy something new in Chrome during the ~120ms paste!
+                    cur_seq = get_clipboard_sequence_number()
+                    if seq_after_action is None or cur_seq == seq_after_action or cur_seq == 0:
+                        set_clipboard_text(prev_clip)
                 except Exception:
                     pass
 
@@ -1240,7 +1373,7 @@ class ZaloDriver:
             if cur_val is not None and not ok:
                 def _silent_bg_paste():
                     if set_clipboard_text(text):
-                        bg_click_at(self._hwnd, *edit_snap.center)
+                        bg_click_at(self._hwnd, *edit_snap.center, activate=False)
                         time.sleep(0.05)
                         bg_send_hotkey(self._hwnd, VK_CONTROL, VK_A)
                         time.sleep(0.04)
@@ -1328,34 +1461,41 @@ class ZaloDriver:
     # Connection diagnostic & Label scanner
     # ------------------------------------------------------------------
     def test_connection(self) -> dict:
-        """Verify connection to Zalo PC and detect visible anchor controls."""
+        """Verify connection to real Zalo.exe and detect visible anchor controls (supports small & full windows)."""
         l, t, r, b = self.ensure_zalo_ready()
+        compact = self._is_compact_layout()
         snaps = self._scan_elements(
-            max_nodes=450,
-            skip_aids=("conversationListId", "conversationList", "messageView"),
+            max_nodes=850,
+            skip_aids=self.SKIP_BLOAT_AIDS,
         )
+        top_bar = (l, t, r, t + int(165 * self._dpi))
         search_box = next(
             (s for s in snaps if s.automation_id == "contact-search-input"),
             None,
         ) or self._find_best_control(
             ("tìm kiếm", "search"),
             control_types=("EditControl",),
-            region=(l, t, l + int(450 * self._dpi), t + int(150 * self._dpi)),
-            skip_aids=("conversationListId", "conversationList", "messageView"),
+            region=top_bar,
+            max_nodes=850,
+            skip_aids=self.SKIP_BLOAT_AIDS,
         )
         add_btn = self._find_best_control(
-            ("thêm bạn", "add friend"),
-            region=(l, t, l + int(450 * self._dpi), t + int(150 * self._dpi)),
-            skip_aids=("conversationListId", "conversationList", "messageView"),
+            (self.ADD_FRIEND_GLYPH, "thêm bạn", "add friend"),
+            region=top_bar,
+            max_nodes=850,
+            skip_aids=self.SKIP_BLOAT_AIDS,
         )
         label_filter = self._find_best_control(
-            ("phân loại",),
-            region=(l, t + int(70 * self._dpi), l + int(450 * self._dpi), t + int(200 * self._dpi)),
-            skip_aids=("conversationListId", "conversationList", "messageView"),
+            ("phân loại", "labels", "classify"),
+            region=(l, t + int(60 * self._dpi), r, t + int(220 * self._dpi)),
+            max_nodes=850,
+            skip_aids=self.SKIP_BLOAT_AIDS,
         )
         return {
             "hwnd": self._hwnd,
             "rect": (l, t, r, b),
+            "size": (r - l, b - t),
+            "compact_mode": compact,
             "dpi_scale": round(self._dpi, 2),
             "uia_nodes": len(snaps),
             "search_box_found": search_box is not None,
@@ -1388,8 +1528,12 @@ class ZaloDriver:
             x_max = mgr_item.rect[2] + int(120 * self._dpi)
         else:
             y_min = anchor_btn.rect[3] + 6 if anchor_btn is not None else t + int(130 * self._dpi)
-            x_min = l + int(60 * self._dpi)
-            x_max = l + int(440 * self._dpi)
+            if anchor_btn is not None:
+                x_min = max(l + int(40 * self._dpi), anchor_btn.rect[0] - int(180 * self._dpi))
+                x_max = anchor_btn.rect[2] + int(220 * self._dpi)
+            else:
+                x_min = l + int(60 * self._dpi)
+                x_max = l + int(440 * self._dpi)
 
         y_max = mgr_item.rect[1] + 2 if mgr_item is not None else min(b - int(60 * self._dpi), y_min + int(460 * self._dpi))
 
@@ -1415,15 +1559,17 @@ class ZaloDriver:
         return labels, mgr_item
 
     def scan_existing_labels(self) -> List[str]:
-        """Read ALL existing 'Phân loại' tags from the user's open Zalo PC app (portal-first + modal + header fallback)."""
+        """Read ALL existing 'Phân loại' tags from the user's open Zalo PC app (works in full & compact small windows!)."""
         l, t, r, b = self.ensure_zalo_ready()
         self._clear_modals()
 
-        filter_region = (l, t + int(60 * self._dpi), l + int(500 * self._dpi), t + int(220 * self._dpi))
+        # In compact 1-pane mode, 'Phân loại' sits near the right edge of the window (up to r), not just l+500*dpi!
+        sb_right = self._sidebar_pane_right(l, r)
+        filter_region = (l, t + int(60 * self._dpi), max(sb_right, min(r, l + int(500 * self._dpi))), t + int(220 * self._dpi))
         lbl_btn = self._find_best_control(
             ("phân loại", "labels", "classify"),
             region=filter_region,
-            max_nodes=700,
+            max_nodes=850,
             skip_aids=self.SKIP_BLOAT_AIDS,
         )
         if lbl_btn is None:
@@ -1433,11 +1579,11 @@ class ZaloDriver:
             lbl_btn = self._find_best_control(
                 ("phân loại", "labels", "classify"),
                 region=filter_region,
-                max_nodes=700,
+                max_nodes=850,
                 skip_aids=self.SKIP_BLOAT_AIDS,
             )
 
-        popup_region = (l + int(40 * self._dpi), t + int(100 * self._dpi), l + int(500 * self._dpi), b - int(30 * self._dpi))
+        popup_region = (l + int(40 * self._dpi), t + int(100 * self._dpi), max(sb_right, min(r, l + int(500 * self._dpi))), b - int(20 * self._dpi))
 
         def _scan_filter_popover() -> List[UIElementSnapshot]:
             if self._win_ctrl is not None:
@@ -1457,27 +1603,32 @@ class ZaloDriver:
                 if s.name
             )
 
-        # Open sidebar 'Phân loại ∨' filter dropdown with multi-channel background click fallbacks
+        # Open sidebar 'Phân loại ∨' filter dropdown: prefer zero-occlusion UIA DoDefaultAction in compact/bg mode!
         cal = self._rel_to_abs("filter_label_btn")
         target_pt = lbl_btn.center if lbl_btn is not None else (cal if cal else (l + int(295 * self._dpi), t + int(102 * self._dpi)))
 
-        if lbl_btn is not None:
-            self._click_snapshot(lbl_btn)
-        else:
-            self._click_point(*target_pt)
-        self._sleep(0.35)
-        snaps = _scan_filter_popover()
+        snaps: List[UIElementSnapshot] = []
+        if lbl_btn is not None and self._use_bg_win32() and lbl_btn.control is not None:
+            if self._invoke_uia_control(lbl_btn.control, allow_legacy_default=True):
+                self._sleep(0.35)
+                snaps = _scan_filter_popover()
+
+        if not _filter_popup_opened(snaps):
+            if self._is_compact_layout():
+                self._ensure_compact_sidebar_visible()
+            if lbl_btn is not None:
+                self._click_snapshot(lbl_btn)
+            else:
+                self._click_point(*target_pt)
+            self._sleep(0.35)
+            snaps = _scan_filter_popover()
 
         if not _filter_popup_opened(snaps) and self._use_bg_win32():
-            bg_click_at(self._hwnd, *target_pt, button="left", activate=True)
+            bg_click_at(self._hwnd, *target_pt, button="left", activate=False)
             self._sleep(0.38)
             snaps = _scan_filter_popover()
         if not _filter_popup_opened(snaps) and self._use_bg_win32():
-            if lbl_btn is not None and lbl_btn.control is not None and self._invoke_uia_control(lbl_btn.control, allow_legacy_default=True):
-                self._sleep(0.38)
-                snaps = _scan_filter_popover()
-        if not _filter_popup_opened(snaps) and self._use_bg_win32():
-            bg_click_at(self._hwnd, *target_pt, button="left", activate=False)
+            bg_click_at(self._hwnd, *target_pt, button="left", activate=True)
             self._sleep(0.38)
             snaps = _scan_filter_popover()
 
@@ -1486,7 +1637,11 @@ class ZaloDriver:
 
         # Also inspect "Quản lý thẻ phân loại" modal so scrolled/overflow tags are NEVER missed!
         if mgr_item is not None:
-            self._click_popover_item(mgr_item)
+            opened_mgr = False
+            if self._use_bg_win32() and mgr_item.control is not None:
+                opened_mgr = self._invoke_uia_control(mgr_item.control, allow_legacy_default=True)
+            if not opened_mgr:
+                self._click_popover_item(mgr_item)
             self._sleep(0.45)
             modal_snaps = (
                 self._scan_modal(max_nodes=1400, max_depth=26)
@@ -1494,6 +1649,15 @@ class ZaloDriver:
                 or self._scan_ui(max_nodes=1200, region=self._modal_region())
             )
             list_hdr = next((s for s in modal_snaps if "danh sách thẻ phân loại" in _norm_vi(_strip_pua(s.name))), None)
+            if list_hdr is None and opened_mgr:
+                self._click_popover_item(mgr_item)
+                self._sleep(0.45)
+                modal_snaps = (
+                    self._scan_modal(max_nodes=1400, max_depth=26)
+                    or (self._scan_popovers(max_nodes=2200, max_depth=26, region=self._modal_region()) if self._win_ctrl is not None else [])
+                    or self._scan_ui(max_nodes=1200, region=self._modal_region())
+                )
+                list_hdr = next((s for s in modal_snaps if "danh sách thẻ phân loại" in _norm_vi(_strip_pua(s.name))), None)
             if list_hdr is not None:
                 m_ymin = list_hdr.rect[3] - 2
                 add_btn = next((s for s in modal_snaps if "thêm phân loại" in _norm_vi(_strip_pua(s.name))), None)
@@ -1525,7 +1689,8 @@ class ZaloDriver:
 
         # Fallback Strategy B: If sidebar filter yielded 0 labels, try active chat #header tag icon popover!
         if not labels and self._win_ctrl is not None:
-            header_region = (l + int(300 * self._dpi), t + int(16 * self._dpi), r - int(60 * self._dpi), t + int(145 * self._dpi))
+            chat_left = self._chat_pane_left(l, r)
+            header_region = (chat_left, t + int(16 * self._dpi), r - int(60 * self._dpi), t + int(145 * self._dpi))
             hdr_btn, hdr_pt = self._find_header_label_target(header_region, "", known_labels=None)
             if hdr_btn is not None:
                 self._click_snapshot(hdr_btn)
@@ -1581,79 +1746,98 @@ class ZaloDriver:
     def _open_add_friend_modal(self) -> None:
         l, t, r, b = self._window_rect()
         self._clear_modals()
-        self._sleep(0.22)
+        self._sleep(0.18)
         self._close_in_chat_search()
 
-        # Tier 1: Locate exact #contact-search-input via fast UIA and click the '+👤' button right beside it
-        # (NEVER press Ctrl+F because Ctrl+F inside chat opens 'Tìm kiếm trong trò chuyện'!)
-        search_box = self._find_by_automation_id("contact-search-input", max_depth=24)
+        # Locate '+👤' Add Friend button across FULL top bar (in compact/small windows it shifts right to x~r-70!)
+        # NEVER press Ctrl+F because Ctrl+F inside chat opens 'Tìm kiếm trong trò chuyện'!
+        search_box = self._find_by_automation_id("contact-search-input", max_depth=26)
         add_target_snap: Optional[UIElementSnapshot] = None
         add_target_pt: Optional[Tuple[int, int]] = None
+
         if search_box is not None:
             btn_reg = (
                 search_box.rect[2] - int(4 * self._dpi),
-                max(t, search_box.rect[1] - int(14 * self._dpi)),
-                search_box.rect[2] + int(95 * self._dpi),
-                search_box.rect[3] + int(14 * self._dpi),
+                max(t, search_box.rect[1] - int(18 * self._dpi)),
+                min(r, search_box.rect[2] + int(115 * self._dpi)),
+                search_box.rect[3] + int(18 * self._dpi),
             )
-            add_near = self._find_best_control(
+            add_target_snap = self._find_best_control(
                 (self.ADD_FRIEND_GLYPH, "thêm bạn", "add friend"),
                 region=btn_reg,
-                max_nodes=300,
+                max_nodes=350,
             )
-            if add_near is not None:
-                add_target_snap = add_near
-                self._click_snapshot(add_near)
-            else:
-                add_target_pt = (search_box.rect[2] + int(24 * self._dpi), search_box.center[1])
-                self._click_point(*add_target_pt)
-            self._sleep(0.5)
-            if self._is_add_friend_modal_open():
+            add_target_pt = (search_box.rect[2] + int(24 * self._dpi), search_box.center[1])
+
+        if add_target_snap is None:
+            top_bar = (l, t, r, t + int(165 * self._dpi))
+            add_target_snap = self._find_best_control(
+                (self.ADD_FRIEND_GLYPH, "thêm bạn", "thêm bạn bằng số điện thoại", "add friend"),
+                region=top_bar,
+                max_nodes=650,
+            )
+
+        # Tier 1 (GOLD STANDARD for compact 1-pane Zalo where chatViewContainer overlays sidebarNav):
+        # UIA LegacyIAccessible.DoDefaultAction fires DOM click directly EVEN WHILE chatViewContainer covers sidebar!
+        compact_mode = self._is_compact_layout()
+        if compact_mode and self._use_bg_win32() and add_target_snap is not None and add_target_snap.control is not None:
+            if self._invoke_uia_control(add_target_snap.control, allow_legacy_default=True):
+                if self._wait_until(self._is_add_friend_modal_open, 0.70, 0.10):
+                    return
+
+        # Tier 2: In compact 1-pane mode, uncover sidebarNav via Back (\uec06) so coordinate click hits '+👤' cleanly!
+        if compact_mode:
+            if self._ensure_compact_sidebar_visible():
+                if add_target_snap is None:
+                    top_bar = (l, t, r, t + int(165 * self._dpi))
+                    add_target_snap = self._find_best_control(
+                        (self.ADD_FRIEND_GLYPH, "thêm bạn", "add friend"),
+                        region=top_bar,
+                        max_nodes=650,
+                    )
+
+        # Tier 3: Direct click on located '+👤' control (or right beside #contact-search-input)
+        if add_target_snap is not None:
+            self._click_snapshot(add_target_snap)
+            if self._wait_until(self._is_add_friend_modal_open, 0.75, 0.12):
+                return
+            # Fallback to direct UIA LegacyIAccessible.DoDefaultAction if wide-mode click didn't open modal
+            if not compact_mode and self._use_bg_win32() and add_target_snap.control is not None:
+                if self._invoke_uia_control(add_target_snap.control, allow_legacy_default=True):
+                    if self._wait_until(self._is_add_friend_modal_open, 0.70, 0.10):
+                        return
+        elif add_target_pt is not None:
+            self._click_point(*add_target_pt)
+            if self._wait_until(self._is_add_friend_modal_open, 0.75, 0.12):
                 return
 
-        # Tier 2: Direct UIA match in top-left sidebar (icon glyph \uec88 or 'Thêm bạn')
-        top_left = (l, t, l + int(460 * self._dpi), t + int(150 * self._dpi))
-        add_btn = self._find_best_control(
-            (self.ADD_FRIEND_GLYPH, "thêm bạn", "thêm bạn bằng số điện thoại", "add friend"),
-            region=top_left,
-            max_nodes=450,
-        )
-        if add_btn is not None:
-            add_target_snap = add_btn
-            self._click_snapshot(add_btn)
-            self._sleep(0.5)
-            if self._is_add_friend_modal_open():
-                return
-
-        # Tier 3: Calibrated or standard relative offset (top-left search bar +👤 icon)
+        # Tier 4: Calibrated or standard relative offset (top-left search bar +👤 icon)
         cal = self._rel_to_abs("add_friend_btn")
-        fallback_pt = cal if cal else (l + int(312 * self._dpi), t + int(56 * self._dpi))
+        fallback_pt = cal if cal else (
+            add_target_pt if add_target_pt is not None else (l + int(312 * self._dpi), t + int(56 * self._dpi))
+        )
         self._click_point(*fallback_pt)
-        self._sleep(0.55)
-        if self._is_add_friend_modal_open():
+        if self._wait_until(self._is_add_friend_modal_open, 0.70, 0.12):
             return
 
-        # Tier 4 (silent retry in background_mode — NEVER calls SetForegroundWindow / never pops Zalo on screen!)
+        # Tier 5 (silent retry in background_mode — NEVER calls SetForegroundWindow / never pops Zalo on screen!)
         if self._use_bg_win32():
-            if add_target_snap is not None and add_target_snap.control is not None:
-                self._invoke_uia_control(add_target_snap.control)
-                self._sleep(0.55)
-                if self._is_add_friend_modal_open():
-                    return
-            pt_to_click = add_target_snap.center if add_target_snap is not None else (add_target_pt or fallback_pt)
-            bg_click_at(self._hwnd, *pt_to_click, activate=True)
-            self._sleep(0.6)
-            if self._is_add_friend_modal_open():
+            pt_to_click = add_target_snap.center if add_target_snap is not None else fallback_pt
+            bg_click_at(self._hwnd, *pt_to_click)
+            if self._wait_until(self._is_add_friend_modal_open, 0.70, 0.12):
                 return
 
-        if not self._is_add_friend_modal_open():
-            # Tier 5: Alt+2 (Contacts) -> "Thêm bạn bằng số điện thoại"
-            self._send_zalo_hotkey(VK_MENU, VK_2)
-            self._sleep(0.45)
-            alt_btn = self._find_best_control(("thêm bạn bằng số điện thoại",), max_nodes=600)
-            if alt_btn:
+        # Tier 6: Alt+2 (Contacts) -> "Thêm bạn bằng số điện thoại"
+        self._send_zalo_hotkey(VK_MENU, VK_2)
+        self._sleep(0.45)
+        alt_btn = self._find_best_control(("thêm bạn bằng số điện thoại",), max_nodes=700)
+        if alt_btn:
+            if self._use_bg_win32() and alt_btn.control is not None:
+                self._invoke_uia_control(alt_btn.control, allow_legacy_default=True)
+            else:
                 self._click_snapshot(alt_btn)
-                self._sleep(0.5)
+            if self._wait_until(self._is_add_friend_modal_open, 0.75, 0.12):
+                return
 
         if not self._is_add_friend_modal_open():
             raise ZaloError("Không mở được cửa sổ 'Thêm bạn' trên Zalo. Hãy dùng nút 'Hiệu chỉnh UI Zalo'.")
@@ -1662,7 +1846,7 @@ class ZaloDriver:
         l, t, r, b = self._window_rect()
         cx, cy = (l + r) // 2, (t + b) // 2
         hw, hh = int(280 * self._dpi), int(340 * self._dpi)
-        return (cx - hw, cy - hh, cx + hw, cy + hh)
+        return (max(l, cx - hw), max(t, cy - hh), min(r, cx + hw), min(b, cy + hh))
 
     def _is_add_friend_modal_open(self) -> bool:
         snaps = self._scan_modal(max_nodes=800, max_depth=24)
@@ -2176,7 +2360,8 @@ class ZaloDriver:
             l, t, r, _b = self._window_rect()
         except Exception:
             return []
-        header_reg = (l + int(280 * self._dpi), t, r, t + int(145 * self._dpi))
+        chat_left = self._chat_pane_left(l, r)
+        header_reg = (chat_left, t, r, t + int(145 * self._dpi))
         return self._scan_ui(max_nodes=450, max_depth=18, region=header_reg)
 
     def _extract_active_chat_title(self, header_snaps: List[UIElementSnapshot]) -> str:
@@ -2224,10 +2409,11 @@ class ZaloDriver:
             return False, block_reason, title
 
         # Also inspect the right-hand info panel (e.g. 'Thông tin nhóm', 'Thành viên nhóm', '4 thành viên') when live
-        if self._win_ctrl is not None:
+        if self._win_ctrl is not None and not self._is_compact_layout():
             try:
                 l, t, r, _b = self._window_rect()
-                right_panel = (max(l + int(300 * self._dpi), r - int(390 * self._dpi)), t, r, t + int(420 * self._dpi))
+                chat_left = self._chat_pane_left(l, r)
+                right_panel = (max(chat_left, r - int(390 * self._dpi)), t, r, t + int(420 * self._dpi))
                 rp_snaps = self._scan_ui(max_nodes=350, max_depth=16, region=right_panel)
                 rp_block = self._check_snaps_for_group_or_system(rp_snaps)
                 if rp_block:
@@ -2247,7 +2433,8 @@ class ZaloDriver:
             if comp is not None and comp.control is not None and self._win_ctrl is not None:
                 return comp, self._scan_from_control(comp.control, max_nodes=max_nodes, max_depth=max_depth)
         l, t, r, b = self._window_rect()
-        comp_reg = (l + int(280 * self._dpi), max(t, b - int(380 * self._dpi)), r, b)
+        chat_left = self._chat_pane_left(l, r)
+        comp_reg = (chat_left, max(t, b - int(380 * self._dpi)), r, b)
         return None, self._scan_ui(max_nodes=max_nodes, max_depth=max_depth, region=comp_reg)
 
     def _extract_embedded_phones(self, text: str) -> List[str]:
@@ -2481,7 +2668,7 @@ class ZaloDriver:
 
         # Cover full visible chat pane below header (LIFO pops newest bottom-most bubbles FIRST!)
         vis_top = t + int(60 * self._dpi)
-        vis_left = l + int(280 * self._dpi)
+        vis_left = msg_view.rect[0] if msg_view.width > 0 else self._chat_pane_left(l, r)
 
         out: List[str] = []
         seen = set()
@@ -2536,7 +2723,7 @@ class ZaloDriver:
         if self._win_ctrl is None:
             return []
         try:
-            l, t, _r, b = self._window_rect()
+            l, t, r, b = self._window_rect()
         except Exception:
             return []
         conv_list = self._find_control_bfs(
@@ -2547,10 +2734,11 @@ class ZaloDriver:
         )
         if conv_list is None or conv_list.control is None:
             return []
+        sb_right = min(r, conv_list.rect[2] + int(8 * self._dpi)) if conv_list.width > 0 else self._sidebar_pane_right(l, r)
         conv_reg = (
             l + int(55 * self._dpi),
             t + int(115 * self._dpi),
-            l + int(440 * self._dpi),
+            sb_right,
             max(t + int(260 * self._dpi), b - int(6 * self._dpi)),
         )
         snaps = self._scan_from_control(conv_list.control, max_nodes=450, max_depth=18, region=conv_reg)
@@ -2610,7 +2798,7 @@ class ZaloDriver:
             # 2) Also check visible bottom chat region fallback (for mocked tests where _win_ctrl is None)
             if self._win_ctrl is None:
                 l, _t, r, b = self._window_rect()
-                bottom_chat = (l + int(300 * self._dpi), b - int(420 * self._dpi), r, b)
+                bottom_chat = (self._chat_pane_left(l, r), b - int(420 * self._dpi), r, b)
                 try:
                     texts.extend(
                         self._collect_texts(
@@ -2773,7 +2961,8 @@ class ZaloDriver:
 
         self._close_in_chat_search()
         l, t, r, b = self._window_rect()
-        chat_region = (l + int(300 * self._dpi), t, r, b)
+        chat_left = self._chat_pane_left(l, r)
+        chat_region = (chat_left, t, r, b)
 
         # ABSOLUTE SAFETY GUARD: NEVER send text or images to any Zalo Group Chat, Community, Cloud, or OA!
         is_safe, safety_err, cur_title = self._inspect_active_chat_safety()
@@ -2876,14 +3065,15 @@ class ZaloDriver:
         return SendMessageResult(success=True, blocked=False, reason="Gửi tin nhắn thành công")
 
     def _focus_chat_composer(self) -> None:
-        """Focus Zalo's exact chat text composer (#chat-input-content-id / #richInput), never moving user's cursor in background mode."""
+        """Focus Zalo's exact chat text composer (#chat-input-content-id / #richInput) across BOTH full and small compact windows."""
         l, t, r, b = self._window_rect()
+        min_composer_x = l + int(55 * self._dpi)
 
         # Tier 1: Exact native UIA AutomationId of Zalo's editable composer input
         # NOTE: NEVER call UIA inp.control.SetFocus() in background_mode (SetFocus forces Windows to jump Virtual Desktops!)
         for aid in ("richInput", "chat-input-content-id", "chat-input-container-id"):
             inp = self._find_by_automation_id(aid, max_depth=26)
-            if inp is not None and inp.rect[0] >= l + int(260 * self._dpi):
+            if inp is not None and inp.rect[0] >= min_composer_x:
                 # Click near middle-left of the input box (safe even when image tray sits below it)
                 self._click_point(inp.rect[0] + min(int(120 * self._dpi), max(20, inp.width // 3)), inp.center[1])
                 self._sleep(0.14)
@@ -2899,7 +3089,7 @@ class ZaloDriver:
                 rect = _rect_tuple(focused.BoundingRectangle)
                 if (
                     "từ khóa" not in f_name
-                    and rect[0] >= l + int(280 * self._dpi)
+                    and rect[0] >= min_composer_x
                     and rect[1] >= b - int(320 * self._dpi)
                 ):
                     return
@@ -2910,7 +3100,7 @@ class ZaloDriver:
         if cal:
             self._click_point(*cal)
         else:
-            chat_left = l + int(360 * self._dpi)
+            chat_left = self._chat_pane_left(l, r)
             self._click_point((chat_left + r) // 2, b - int(65 * self._dpi))
         self._sleep(0.15)
 
@@ -2948,16 +3138,20 @@ class ZaloDriver:
         b: Optional[int] = None,
         expected_names: Tuple[str, ...] = (),
     ) -> Optional[Tuple[int, int]]:
-        """Safely locate the currently active personal conversation row across the FULL left sidebar height."""
-        if b is None:
-            try:
-                _wl, _wt, _wr, b = self._window_rect()
-            except Exception:
+        """Safely locate the currently active personal conversation row across the FULL left sidebar height (full & compact)."""
+        try:
+            _wl, _wt, r, wb = self._window_rect()
+            if b is None:
+                b = wb
+        except Exception:
+            r = l + int(1280 * self._dpi)
+            if b is None:
                 b = t + int(760 * self._dpi)
+        sb_right = self._sidebar_pane_right(l, r)
         conv_reg = (
             l + int(55 * self._dpi),
             t + int(115 * self._dpi),
-            l + int(450 * self._dpi),
+            sb_right,
             max(t + int(280 * self._dpi), b - int(6 * self._dpi)),
         )
         snaps: List[UIElementSnapshot] = []
@@ -3102,7 +3296,7 @@ class ZaloDriver:
 
         self._check_abort()
         l, t, r, b = self._window_rect()
-        chat_left = l + int(300 * self._dpi)
+        chat_left = self._chat_pane_left(l, r)
         header_region = (chat_left, t + int(16 * self._dpi), r - int(60 * self._dpi), t + int(145 * self._dpi))
         target_norm = _norm_vi(target)
         target_plain = _strip_accents(target)
@@ -3135,10 +3329,13 @@ class ZaloDriver:
             # Strategy 1: Direct #header tag icon (\uecb2/\ued60/\ueda3), label badge, or subtitle geometry
             lbl_btn, lbl_pt = self._find_header_label_target(header_region, target, known_labels)
             if lbl_btn is not None:
-                self._click_snapshot(lbl_btn)
-                opened = self._wait_until(self._is_label_popover_open, 0.55, 0.14)
+                if self._use_bg_win32() and lbl_btn.control is not None:
+                    if self._invoke_uia_control(lbl_btn.control, allow_legacy_default=True):
+                        opened = self._wait_until(self._is_label_popover_open, 0.55, 0.14)
+                if not opened:
+                    self._click_snapshot(lbl_btn)
+                    opened = self._wait_until(self._is_label_popover_open, 0.55, 0.14)
                 if not opened and self._use_bg_win32():
-                    # Fallback if UIA InvokePattern didn't trigger React's onClick on the tag icon
                     bg_click_at(self._hwnd, *lbl_btn.center, button="left", activate=True)
                     opened = self._wait_until(self._is_label_popover_open, 0.55, 0.14)
             elif lbl_pt is not None:
@@ -3154,6 +3351,8 @@ class ZaloDriver:
 
             # Strategy 3: Right-click the exact active conversation in left sidebar -> "Phân loại"
             if not opened:
+                if self._is_compact_layout():
+                    self._ensure_compact_sidebar_visible()
                 conv_pt = self._find_active_conv_point(l, t, b, expected_names=(active_title,))
                 if conv_pt is not None:
                     self._click_point(conv_pt[0], conv_pt[1], button="right")
@@ -3254,10 +3453,15 @@ class ZaloDriver:
         expected_names: Tuple[str, ...],
     ) -> Optional[Tuple[int, int]]:
         """Positively locate the blocked stranger's conversation row in the left sidebar (#conversationListId)."""
+        try:
+            _wl, _wt, r, _wb = self._window_rect()
+        except Exception:
+            r = l + int(1280 * self._dpi)
+        sb_right = self._sidebar_pane_right(l, r)
         conv_reg = (
             l + int(55 * self._dpi),
             t + int(115 * self._dpi),
-            l + int(440 * self._dpi),
+            sb_right,
             max(t + int(260 * self._dpi), b - int(6 * self._dpi)),
         )
         snaps: List[UIElementSnapshot] = []
@@ -3352,10 +3556,15 @@ class ZaloDriver:
 
         Never returns True just because Zalo auto-selected a different adjacent conversation after deletion!
         """
+        try:
+            _wl, _wt, r, _wb = self._window_rect()
+        except Exception:
+            r = l + int(1280 * self._dpi)
+        sb_right = self._sidebar_pane_right(l, r)
         conv_reg = (
             l + int(55 * self._dpi),
             t + int(115 * self._dpi),
-            l + int(440 * self._dpi),
+            sb_right,
             max(t + int(260 * self._dpi), b - int(6 * self._dpi)),
         )
         snaps: List[UIElementSnapshot] = []
@@ -3407,10 +3616,15 @@ class ZaloDriver:
 
     def _find_sidebar_row_more_point(self, l: int, t: int, b: int, row_y: int) -> Optional[Tuple[int, int]]:
         """Locate the hover '...' (More) button on a specific sidebar row inside #conversationListId."""
+        try:
+            _wl, _wt, r, _wb = self._window_rect()
+        except Exception:
+            r = l + int(1280 * self._dpi)
+        sb_right = self._sidebar_pane_right(l, r)
         row_reg = (
-            l + int(220 * self._dpi),
+            max(l + int(160 * self._dpi), sb_right - int(220 * self._dpi)),
             max(t + int(110 * self._dpi), row_y - int(28 * self._dpi)),
-            l + int(430 * self._dpi),
+            sb_right,
             min(b, row_y + int(28 * self._dpi)),
         )
         snaps: List[UIElementSnapshot] = []
@@ -3651,7 +3865,11 @@ class ZaloDriver:
             return False, f"An toàn: {safety_err}"
 
         l, t, r, b = self._window_rect()
-        menu_reg = (l + int(40 * self._dpi), t + int(70 * self._dpi), l + int(520 * self._dpi), b)
+        # In compact 1-pane mode, uncover sidebarNav via Back (\uec06) AFTER safety check passes so sidebar row can be deleted!
+        if self._is_compact_layout():
+            self._ensure_compact_sidebar_visible()
+        sb_right = self._sidebar_pane_right(l, r)
+        menu_reg = (l + int(40 * self._dpi), t + int(70 * self._dpi), max(sb_right, min(r, l + int(520 * self._dpi))), b)
         del_targets = ("xóa hội thoại", "xoá hội thoại", "delete conversation")
         last_err = "Không xác định chính xác dòng hội thoại bị chặn để xóa (bỏ qua an toàn)"
 
@@ -3835,7 +4053,8 @@ class ZaloDriver:
             return hdr
 
         l, t, r, b = self._window_rect()
-        header_reg = (l + int(260 * self._dpi), t, r - int(60 * self._dpi), t + int(135 * self._dpi))
+        chat_left = self._chat_pane_left(l, r)
+        header_reg = (chat_left, t, r - int(60 * self._dpi), t + int(135 * self._dpi))
         snaps = self._scan_ui(max_nodes=750, region=header_reg)
         ava2 = next((s for s in snaps if s.automation_id == "ava_chat_box_view"), None)
         if ava2 is not None:
@@ -3853,6 +4072,10 @@ class ZaloDriver:
         # Tier 1: Exact Zalo DOM id='ava_chat_box_view' or left avatar slot inside id='header'
         ava_or_hdr = self._find_header_avatar_snapshot()
         if ava_or_hdr is not None:
+            if self._use_bg_win32() and ava_or_hdr.automation_id == "ava_chat_box_view" and ava_or_hdr.control is not None:
+                if self._invoke_uia_control(ava_or_hdr.control, allow_legacy_default=True):
+                    if self._wait_until(self._is_profile_modal_open, 0.85, 0.14):
+                        return True
             if ava_or_hdr.automation_id == "header":
                 attempts.append((
                     "header_left",
@@ -3867,15 +4090,16 @@ class ZaloDriver:
             attempts.append(("calibrated", cal))
 
         # Tier 3: Relative to chat header tag/stranger anchor or default offset
-        header_reg = (l + int(280 * self._dpi), t, r - int(80 * self._dpi), t + int(130 * self._dpi))
+        chat_left = self._chat_pane_left(l, r)
+        header_reg = (chat_left, t, r - int(80 * self._dpi), t + int(130 * self._dpi))
         anchor = self._find_best_control(
             ("phân loại", "người lạ") + self.HEADER_TAG_GLYPHS,
             region=header_reg,
             max_nodes=600,
         )
         if anchor is not None:
-            attempts.append(("anchor_left", (max(l + int(320 * self._dpi), anchor.rect[0] - int(36 * self._dpi)), t + int(56 * self._dpi))))
-        attempts.append(("default_offset", (l + int(435 * self._dpi), t + int(56 * self._dpi))))
+            attempts.append(("anchor_left", (max(chat_left + int(24 * self._dpi), anchor.rect[0] - int(36 * self._dpi)), t + int(56 * self._dpi))))
+        attempts.append(("default_offset", (chat_left + int(75 * self._dpi), t + int(56 * self._dpi))))
 
         tried_pts: List[Tuple[int, int]] = []
         for _tag, pt in attempts:
@@ -3921,11 +4145,15 @@ class ZaloDriver:
         # 1) Direct glyph (\ueaee = Edit_1_24_Line) / AutomationId / 'Chỉnh sửa'
         edit_btn = self._find_edit_alias_in_snaps(modal_snaps)
         if edit_btn is not None:
+            if self._use_bg_win32() and edit_btn.control is not None:
+                if self._invoke_uia_control(edit_btn.control, allow_legacy_default=True):
+                    if self._wait_until(self._is_alias_popup_open, 0.65, 0.14):
+                        return True
             self._click_snapshot(edit_btn)
             if self._wait_until(self._is_alias_popup_open, 0.65, 0.14):
                 return True
             if self._use_bg_win32():
-                bg_click_at(self._hwnd, *edit_btn.center, button="left", activate=True)
+                bg_click_at(self._hwnd, *edit_btn.center, button="left", activate=False)
                 if self._wait_until(self._is_alias_popup_open, 0.65, 0.14):
                     return True
 
@@ -4081,7 +4309,8 @@ class ZaloDriver:
                 self._clear_modals()
                 self._sleep(0.25)
             ava_or_hdr = self._find_header_avatar_snapshot()
-            header_reg = (l + int(280 * self._dpi), t, r - int(80 * self._dpi), t + int(115 * self._dpi))
+            chat_left = self._chat_pane_left(l, r)
+            header_reg = (chat_left, t, r - int(80 * self._dpi), t + int(115 * self._dpi))
             if ava_or_hdr is not None:
                 if ava_or_hdr.automation_id == "ava_chat_box_view":
                     hover_x = ava_or_hdr.rect[2] + int(65 * self._dpi)
@@ -4090,7 +4319,7 @@ class ZaloDriver:
                     hover_x = ava_or_hdr.rect[0] + int(115 * self._dpi)
                     hover_y = ava_or_hdr.rect[1] + int(24 * self._dpi)
             else:
-                hover_x = l + int(500 * self._dpi)
+                hover_x = chat_left + int(140 * self._dpi)
                 hover_y = t + int(46 * self._dpi)
             self._hover_point(hover_x, hover_y)
             self._sleep(0.35)
@@ -4110,8 +4339,11 @@ class ZaloDriver:
 
         # Strategy 4: Switch to Messages tab (Alt+1) -> Right-click exact active conversation -> 'Đặt tên gợi nhớ'
         if not alias_opened:
-            self._send_zalo_hotkey(VK_MENU, VK_1)
-            self._sleep(0.3)
+            if self._is_compact_layout():
+                self._ensure_compact_sidebar_visible()
+            else:
+                self._send_zalo_hotkey(VK_MENU, VK_1)
+                self._sleep(0.3)
             conv_pt = self._find_active_conv_point(l, t, b, expected_names=(active_title,))
             if conv_pt is not None:
                 self._click_point(conv_pt[0], conv_pt[1], button="right")
@@ -4166,7 +4398,8 @@ class ZaloDriver:
             self._sleep(0.2)
 
         # Fallback Strategy 2: Stranger banner inside chat pane (do NOT skip messageView!)
-        banner_reg = (l + int(280 * self._dpi), t + int(60 * self._dpi), r, t + int(250 * self._dpi))
+        chat_left = self._chat_pane_left(l, r)
+        banner_reg = (chat_left, t + int(60 * self._dpi), r, t + int(250 * self._dpi))
         banner_texts = " | ".join(
             self._collect_texts(
                 max_nodes=450,
@@ -4367,6 +4600,9 @@ class ZaloDriver:
                 return True, active_title
 
         # Strategy 1B: Visible 'My Documents' / 'Cloud của tôi' conversation row in #conversationListId
+        if self._is_compact_layout():
+            self._ensure_compact_sidebar_visible()
+        sb_right = self._sidebar_pane_right(l, r)
         conv_snaps: List[UIElementSnapshot] = []
         if self._win_ctrl is not None:
             conv_list = self._find_control_bfs(
@@ -4376,17 +4612,22 @@ class ZaloDriver:
                 skip_aids=("messageView",),
             )
             if conv_list is not None and conv_list.control is not None:
-                conv_reg = (l + int(55 * self._dpi), t + int(95 * self._dpi), l + int(440 * self._dpi), b - int(10 * self._dpi))
+                conv_reg = (l + int(55 * self._dpi), t + int(95 * self._dpi), sb_right, b - int(10 * self._dpi))
                 conv_snaps = self._scan_from_control(conv_list.control, max_nodes=450, max_depth=18, region=conv_reg)
         else:
-            conv_reg = (l + int(55 * self._dpi), t + int(95 * self._dpi), l + int(440 * self._dpi), b - int(10 * self._dpi))
+            conv_reg = (l + int(55 * self._dpi), t + int(95 * self._dpi), sb_right, b - int(10 * self._dpi))
             conv_snaps = self._scan_ui(max_nodes=450, max_depth=18, region=conv_reg)
 
         row_item = self._find_my_documents_in_snaps(conv_snaps)
         if row_item is not None:
+            if self._use_bg_win32() and row_item.control is not None:
+                self._invoke_uia_control(row_item.control, allow_legacy_default=True)
+                if self._wait_until(_is_opened, 0.70, 0.12):
+                    _, active_title = self._verify_my_documents_header(self._scan_active_chat_header())
+                    return True, active_title
             self._click_snapshot(row_item)
             if not self._wait_until(_is_opened, 0.85, 0.12) and self._use_bg_win32():
-                bg_click_at(self._hwnd, *row_item.center, button="left", activate=True)
+                bg_click_at(self._hwnd, *row_item.center, button="left", activate=False)
                 self._wait_until(_is_opened, 0.85, 0.12)
             ok, active_title = self._verify_my_documents_header(self._scan_active_chat_header())
             if ok:
@@ -4395,7 +4636,7 @@ class ZaloDriver:
         # Strategy 2: Local sidebar search (#contact-search-input) — ZERO phone lookup quota used!
         search_box = self._find_by_automation_id("contact-search-input", max_depth=24)
         if search_box is None:
-            top_left = (l + int(50 * self._dpi), t, l + int(420 * self._dpi), t + int(110 * self._dpi))
+            top_left = (l + int(50 * self._dpi), t, sb_right, t + int(145 * self._dpi))
             search_box = self._find_best_control(
                 ("tìm kiếm", "search"),
                 control_types=("EditControl",),
@@ -4404,7 +4645,7 @@ class ZaloDriver:
             )
 
         if search_box is not None:
-            sidebar_reg = (l + int(55 * self._dpi), t + int(85 * self._dpi), l + int(440 * self._dpi), b - int(20 * self._dpi))
+            sidebar_reg = (l + int(55 * self._dpi), t + int(85 * self._dpi), sb_right, b - int(20 * self._dpi))
             for query in ("My Documents", "Cloud của tôi"):
                 self._check_abort()
                 self._fill_input_text(search_box, query, fast=True)
@@ -4422,16 +4663,21 @@ class ZaloDriver:
 
                 found_item = self._find_my_documents_in_snaps(res_snaps)
                 if found_item is not None:
+                    if self._use_bg_win32() and found_item.control is not None:
+                        self._invoke_uia_control(found_item.control, allow_legacy_default=True)
+                        if self._wait_until(_is_opened, 0.70, 0.12):
+                            _, active_title = self._verify_my_documents_header(self._scan_active_chat_header())
+                            return True, active_title
                     self._click_snapshot(found_item)
                     if not self._wait_until(_is_opened, 0.90, 0.12) and self._use_bg_win32():
-                        bg_click_at(self._hwnd, *found_item.center, button="left", activate=True)
+                        bg_click_at(self._hwnd, *found_item.center, button="left", activate=False)
                         self._wait_until(_is_opened, 0.90, 0.12)
                     ok, active_title = self._verify_my_documents_header(self._scan_active_chat_header())
                     if ok:
                         # Close search bar cleanly if 'Đóng' is still visible
                         close_srch = self._find_best_control(
                             ("đóng", "close"),
-                            region=(l + int(220 * self._dpi), t, l + int(450 * self._dpi), t + int(110 * self._dpi)),
+                            region=(l + int(180 * self._dpi), t, sb_right, t + int(145 * self._dpi)),
                             max_nodes=250,
                         )
                         if close_srch is not None:

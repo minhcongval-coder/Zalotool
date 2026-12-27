@@ -513,6 +513,7 @@ class CampaignRunner:
         hourly_done = 0
         consecutive_hourly_limits = 0
         consecutive_daily_limits = 0
+        consecutive_ui_errors = 0
 
         row_idx = self.start_index
         while row_idx < total_customers:
@@ -672,8 +673,25 @@ class CampaignRunner:
                 self.on_log(f"  -> [Giả lập OK] {cust.phone} | Lưu tên+SĐT: {alias_str}{img_note}")
             else:
                 try:
-                    lookup: LookupResult = self.driver.lookup_phone(cust.phone)
-                    # Lookup completed cleanly -> counts 1 toward Zalo's hourly search quota
+                    try:
+                        lookup: LookupResult = self.driver.lookup_phone(cust.phone)
+                    except (ZaloRateLimitError, ZaloNotLoggedInError, ZaloNotRunningError, ZaloAbortedError):
+                        raise
+                    except ZaloError as first_lookup_err:
+                        # Auto-recover once on transient UI/window/focus drift (e.g. Zalo resized/minimized mid-run)
+                        self.on_log(
+                            f"  -> 🔄 Gặp lỗi thao tác ({first_lookup_err}) — tự kết nối lại Zalo PC và thử lại 1 lần..."
+                        )
+                        if hasattr(self.driver, "release_uia_objects"):
+                            try:
+                                self.driver.release_uia_objects()
+                            except Exception:
+                                pass
+                        time.sleep(0.55)
+                        lookup = self.driver.lookup_phone(cust.phone)
+
+                    # Lookup completed cleanly -> reset consecutive UI-error counter & count 1 toward hourly search quota
+                    consecutive_ui_errors = 0
                     hourly_done += 1
                     consecutive_hourly_limits = 0
                     consecutive_daily_limits = 0
@@ -1024,6 +1042,17 @@ class CampaignRunner:
                     self.on_log(f"!!! DỪNG AN TOÀN: {aborted_reason}")
                     break
                 except ZaloError as err:
+                    consecutive_ui_errors += 1
+                    if consecutive_ui_errors >= 3:
+                        # Circuit breaker: NEVER burn through 20 customers in a row on repeated UI failure!
+                        # Preserve exact checkpoint at row_idx so zero customers are lost!
+                        seen_phones.discard(cust.phone)
+                        aborted_reason = (
+                            f"Dừng an toàn sau {consecutive_ui_errors} lỗi thao tác liên tiếp ({err}). "
+                            f"Đã giữ nguyên vị trí dòng #{row_idx + 1} để chạy tiếp sau khi kiểm tra Zalo!"
+                        )
+                        self.on_log(f"!!! DỪNG AN TOÀN: {aborted_reason}")
+                        break
                     fail_count += 1
                     actionable_done += 1
                     performed_network_action = True
@@ -1042,7 +1071,7 @@ class CampaignRunner:
                     self.results.append(res_row)
                     self.on_row_update(row_idx, res_row)
                     self._advance_checkpoint(row_idx, res_row)
-                    self.on_log(f"  -> Lỗi: {err}")
+                    self.on_log(f"  -> Lỗi ({consecutive_ui_errors}/3): {err}")
                 except Exception as err:
                     fail_count += 1
                     actionable_done += 1
@@ -1477,6 +1506,7 @@ class ZaloExistenceScanner:
         hourly_done = 0
         consecutive_hourly_limits = 0
         consecutive_daily_limits = 0
+        consecutive_ui_errors = 0
         hit_daily_limit = False
         stopped_early = False
         stop_reason = ""
@@ -1563,6 +1593,7 @@ class ZaloExistenceScanner:
                     hourly_done += 1
                     consecutive_hourly_limits = 0
                     consecutive_daily_limits = 0
+                    consecutive_ui_errors = 0
 
                     if lookup.found:
                         row_states[idx] = "found"
@@ -1696,8 +1727,13 @@ class ZaloExistenceScanner:
                     self.on_log(f"!!! DỪNG QUÉT: {stop_reason}")
                     break
                 except Exception as err:
+                    consecutive_ui_errors += 1
                     # Keep row unchecked on unexpected transient error so zero good data is wrongly deleted
                     self.on_log(f"  [#{idx + 1}] ⚠️ Lỗi tạm thời khi quét {cust.phone} (giữ lại): {err}")
+                    if consecutive_ui_errors >= 3:
+                        stop_reason = f"Dừng quét an toàn sau {consecutive_ui_errors} lỗi thao tác liên tiếp ({err})."
+                        self.on_log(f"!!! DỪNG QUÉT AN TOÀN: {stop_reason}")
+                        break
                     q_pos += 1
         finally:
             if not self.settings.dry_run:

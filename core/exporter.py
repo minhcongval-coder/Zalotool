@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -282,6 +282,113 @@ def export_remaining_customers_xlsx(
         for i, w in enumerate([7, 24, 15, 16, 13, 22, 18, 18, 28, 20, 38], start=1):
             ws_res.column_dimensions[get_column_letter(i)].width = w
         ws_res.freeze_panes = "A2"
+
+    wb.save(dest)
+    return dest
+
+
+def export_clean_customers_xlsx(
+    customers: List[CustomerRecord],
+    out_path: str | Path,
+    extra_unnamed_phones: Optional[List[Tuple[str, str, str]]] = None,
+    rejected_records: Optional[List[CustomerRecord]] = None,
+) -> Path:
+    """Export normalized, deduplicated, Zalo-ready Vietnamese customers to a clean .xlsx workbook.
+
+    Sheet 1 ('DSKH Chuẩn Zalo') uses exact tool-native headers ('STT', 'Họ tên', 'Giới tính', 'SĐT', 'Mã căn',
+    'Nhà mạng', 'Ghi chú') with '@' text formatting on SĐT & Mã căn for 100% lossless import into the tool.
+    Optional Sheet 2 ('SĐT bổ sung chưa có tên') and Sheet 3 ('Bị loại - SĐT sai') are auto-skipped on import.
+    """
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "DSKH Chuẩn Zalo"
+
+    headers = ["STT", "Họ tên", "Giới tính", "SĐT", "Mã căn", "Nhà mạng", "Ghi chú"]
+    ws.append(headers)
+    header_fill = PatternFill("solid", fgColor="0068FF")
+    header_font = Font(name="Segoe UI", size=10, bold=True, color="FFFFFF")
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 26
+
+    for idx, c in enumerate(customers, start=1):
+        gender_val = (getattr(c, "gender", "") or "").strip()
+        if not gender_val:
+            if c.salutation == "Anh":
+                gender_val = "Nam"
+            elif c.salutation == "Chị":
+                gender_val = "Nữ"
+            else:
+                gender_val = c.salutation or "Anh/Chị"
+        ws.append([
+            idx,
+            c.full_name or c.raw_name or "",
+            gender_val,
+            c.phone or "",
+            c.unit_code or "",
+            c.carrier or "",
+            c.note or "",
+        ])
+        r_num = ws.max_row
+        ws.cell(row=r_num, column=4).number_format = "@"
+        ws.cell(row=r_num, column=5).number_format = "@"
+
+    for i, w in enumerate([7, 30, 11, 15, 14, 13, 38], start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:G{max(1, ws.max_row)}"
+
+    if extra_unnamed_phones:
+        ws_extra = wb.create_sheet(title="SĐT bổ sung chưa có tên")
+        e_headers = ["STT", "SĐT", "Nhà mạng", "Nguồn trích xuất"]
+        ws_extra.append(e_headers)
+        e_fill = PatternFill("solid", fgColor="E8F2FF")
+        e_font = Font(name="Segoe UI", size=10, bold=True, color="0B3B8C")
+        for col_idx in range(1, len(e_headers) + 1):
+            c = ws_extra.cell(row=1, column=col_idx)
+            c.fill = e_fill
+            c.font = e_font
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        ws_extra.row_dimensions[1].height = 24
+        for idx, (phone, carrier, source_label) in enumerate(extra_unnamed_phones, start=1):
+            ws_extra.append([idx, phone, carrier, source_label])
+            ws_extra.cell(row=ws_extra.max_row, column=2).number_format = "@"
+        for i, w in enumerate([7, 16, 14, 32], start=1):
+            ws_extra.column_dimensions[get_column_letter(i)].width = w
+        ws_extra.freeze_panes = "A2"
+
+    if rejected_records:
+        ws_rej = wb.create_sheet(title="Bị loại - SĐT sai")
+        r_headers = ["STT", "Họ tên gốc", "SĐT gốc", "Mã căn", "Ghi chú", "Lý do loại"]
+        ws_rej.append(r_headers)
+        r_fill = PatternFill("solid", fgColor="FEE4E2")
+        r_font = Font(name="Segoe UI", size=10, bold=True, color="912018")
+        for col_idx in range(1, len(r_headers) + 1):
+            c = ws_rej.cell(row=1, column=col_idx)
+            c.fill = r_fill
+            c.font = r_font
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        ws_rej.row_dimensions[1].height = 24
+        for idx, rec in enumerate(rejected_records, start=1):
+            ws_rej.append([
+                idx,
+                rec.full_name or rec.raw_name or "",
+                rec.raw_phone or rec.phone or "",
+                rec.unit_code or "",
+                rec.note or "",
+                rec.parse_note or "Không phải SĐT di động VN chuẩn 10 số",
+            ])
+            ws_rej.cell(row=ws_rej.max_row, column=3).number_format = "@"
+            ws_rej.cell(row=ws_rej.max_row, column=4).number_format = "@"
+        for i, w in enumerate([7, 30, 26, 14, 24, 38], start=1):
+            ws_rej.column_dimensions[get_column_letter(i)].width = w
+        ws_rej.freeze_panes = "A2"
 
     wb.save(dest)
     return dest

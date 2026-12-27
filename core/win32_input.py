@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import os
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -25,6 +26,13 @@ SW_SHOWNOACTIVATE = 4
 SW_SHOW = 5
 SW_RESTORE = 9
 
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+HWND_BOTTOM = wintypes.HWND(1)
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
 WM_ACTIVATE = 0x0006
 WA_ACTIVE = 1
 WM_SETFOCUS = 0x0007
@@ -44,8 +52,11 @@ MAPVK_VK_TO_VSC = 0
 SMTO_ABORTIFHUNG = 0x0002
 
 VK_LSHIFT = 0xA0
+VK_RSHIFT = 0xA1
 VK_LCONTROL = 0xA2
+VK_RCONTROL = 0xA3
 VK_LMENU = 0xA4
+VK_RMENU = 0xA5
 
 CF_UNICODETEXT = 13
 CF_DIB = 8
@@ -154,6 +165,17 @@ class DROPFILES(ctypes.Structure):
     ]
 
 
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", POINT),
+        ("ptMaxPosition", POINT),
+        ("rcNormalPosition", RECT),
+    ]
+
+
 # Configure Win32 function argtypes/restypes for 64-bit safety
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = ctypes.c_void_p
@@ -239,6 +261,31 @@ user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR,
 user32.FindWindowExW.restype = wintypes.HWND
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
+]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+user32.GetWindowPlacement.restype = wintypes.BOOL
+user32.GetClipboardSequenceNumber.argtypes = []
+user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 if hasattr(user32, "GetDpiForWindow"):
     user32.GetDpiForWindow.argtypes = [wintypes.HWND]
     user32.GetDpiForWindow.restype = wintypes.UINT
@@ -258,6 +305,65 @@ def get_foreground_window() -> int:
         return int(user32.GetForegroundWindow() or 0)
     except Exception:
         return 0
+
+
+def get_clipboard_sequence_number() -> int:
+    try:
+        return int(user32.GetClipboardSequenceNumber() or 0)
+    except Exception:
+        return 0
+
+
+def get_window_process_name(hwnd: int) -> str:
+    """Return lowercased executable basename owning hwnd (e.g. 'zalo.exe', 'chrome.exe')."""
+    if not hwnd:
+        return ""
+    try:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            sz = wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
+                return os.path.basename(buf.value).lower()
+        finally:
+            kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return ""
+
+
+def is_zalo_process_hwnd(hwnd: int) -> bool:
+    """Strictly verify hwnd belongs to the real Zalo PC desktop executable (NEVER Chrome/Edge/IDE tabs!)."""
+    return get_window_process_name(hwnd) == "zalo.exe"
+
+
+def get_window_normal_rect(hwnd: int) -> Tuple[int, int, int, int]:
+    """Return restored rcNormalPosition of hwnd (works accurately even when window is minimized/IsIconic!)."""
+    if not hwnd:
+        return (0, 0, 0, 0)
+    try:
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+        if user32.GetWindowPlacement(wintypes.HWND(hwnd), ctypes.byref(wp)):
+            r = wp.rcNormalPosition
+            return int(r.left), int(r.top), int(r.right), int(r.bottom)
+    except Exception:
+        pass
+    return get_window_rect(hwnd)
+
+
+def resolve_bg_input_hwnd(hwnd: int) -> int:
+    """Route background Win32 input directly to Chromium's Chrome_RenderWidgetHostHWND child when available."""
+    if not hwnd:
+        return 0
+    render_ch = find_render_child_hwnd(hwnd)
+    return render_ch if render_ch else int(hwnd)
 
 
 def is_window_on_current_virtual_desktop(hwnd: int) -> Optional[bool]:
@@ -290,7 +396,7 @@ def is_window_on_current_virtual_desktop(hwnd: int) -> Optional[bool]:
 
 
 def ensure_window_visible_no_activate(hwnd: int) -> bool:
-    """Keep target window usable WITHOUT stealing focus or switching Windows Virtual Desktops."""
+    """Keep target window usable WITHOUT stealing focus, covering user's browser, or switching Virtual Desktops."""
     if not hwnd:
         return False
     h = wintypes.HWND(hwnd)
@@ -301,7 +407,39 @@ def ensure_window_visible_no_activate(hwnd: int) -> bool:
     if is_window_on_current_virtual_desktop(hwnd) is False:
         return True
     if user32.IsIconic(h) or not user32.IsWindowVisible(h):
+        prev_fg = int(user32.GetForegroundWindow() or 0)
         user32.ShowWindow(h, SW_SHOWNOACTIVATE)
+        # Immediately place restored window at the bottom of Z-order so it stays BEHIND the user's active web browser!
+        try:
+            user32.SetWindowPos(
+                h,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
+        # Electron/Chromium apps sometimes self-activate asynchronously right after unminimizing;
+        # if Zalo grabbed foreground from the user's browser/app, push it back behind & restore focus!
+        if prev_fg and prev_fg != int(hwnd):
+            try:
+                time.sleep(0.05)
+                if int(user32.GetForegroundWindow() or 0) == int(hwnd):
+                    user32.SetWindowPos(
+                        h,
+                        HWND_BOTTOM,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                    user32.SetForegroundWindow(wintypes.HWND(prev_fg))
+            except Exception:
+                pass
     return True
 
 
@@ -310,10 +448,11 @@ def _make_lparam(x: int, y: int) -> int:
 
 
 def bg_move_cursor(hwnd: int, screen_x: int, screen_y: int) -> bool:
-    """Send WM_MOUSEMOVE directly to hwnd client coords WITHOUT moving the physical mouse cursor."""
+    """Send WM_MOUSEMOVE directly to Chromium render child (or hwnd) WITHOUT moving the physical mouse cursor."""
     if not hwnd:
         return False
-    h = wintypes.HWND(hwnd)
+    target = resolve_bg_input_hwnd(hwnd)
+    h = wintypes.HWND(target)
     pt = POINT(int(screen_x), int(screen_y))
     if not user32.ScreenToClient(h, ctypes.byref(pt)):
         return False
@@ -327,18 +466,21 @@ def bg_click_at(
     screen_x: int,
     screen_y: int,
     button: str = "left",
-    activate: bool = True,
+    activate: bool = False,
 ) -> bool:
-    """Click client coordinates inside hwnd via PostMessageW WITHOUT touching the physical mouse cursor or popping window."""
+    """Click client coordinates inside Chromium render child (or hwnd) via PostMessageW WITHOUT stealing focus or mouse."""
     if not hwnd:
         return False
-    h = wintypes.HWND(hwnd)
+    target = resolve_bg_input_hwnd(hwnd)
+    is_render_child = target != int(hwnd)
+    h = wintypes.HWND(target)
     pt = POINT(int(screen_x), int(screen_y))
     if not user32.ScreenToClient(h, ctypes.byref(pt)):
         return False
     lp = _make_lparam(pt.x, pt.y)
     if activate:
-        user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
+        if not is_render_child:
+            user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
         user32.PostMessageW(h, WM_SETFOCUS, 0, 0)
     user32.PostMessageW(h, WM_MOUSEMOVE, 0, lp)
     time.sleep(0.015)
@@ -351,7 +493,7 @@ def bg_click_at(
         # NOT PostMessageW's client coords! Explicitly posting WM_CONTEXTMENU with exact screen (x, y)
         # makes Chromium/Electron fire React's onContextMenu on the exact target row without moving user's mouse!
         screen_lp = _make_lparam(int(screen_x), int(screen_y))
-        user32.PostMessageW(h, WM_CONTEXTMENU, int(hwnd), screen_lp)
+        user32.PostMessageW(h, WM_CONTEXTMENU, int(target), screen_lp)
     else:
         user32.PostMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, lp)
         time.sleep(0.03)
@@ -360,15 +502,18 @@ def bg_click_at(
 
 
 def bg_press_key(hwnd: int, vk: int) -> bool:
-    """Send a key press directly to hwnd via PostMessageW WITHOUT global SendInput or focus stealing."""
+    """Send a key press directly to Chromium render child (or hwnd) via PostMessageW WITHOUT stealing focus or user keys."""
     if not hwnd:
         return False
-    h = wintypes.HWND(hwnd)
+    target = resolve_bg_input_hwnd(hwnd)
+    is_render_child = target != int(hwnd)
+    h = wintypes.HWND(target)
     scan = int(user32.MapVirtualKeyW(int(vk), MAPVK_VK_TO_VSC)) & 0xFF
     ext = 1 if vk in (VK_END, VK_DELETE) else 0
     lp_down = 1 | (scan << 16) | (ext << 24)
     lp_up = 1 | (scan << 16) | (ext << 24) | (1 << 30) | (1 << 31)
-    user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
+    if not is_render_child:
+        user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
     user32.PostMessageW(h, WM_SETFOCUS, 0, 0)
     user32.PostMessageW(h, WM_KEYDOWN, int(vk), lp_down)
     time.sleep(0.02)
@@ -377,13 +522,15 @@ def bg_press_key(hwnd: int, vk: int) -> bool:
 
 
 def bg_send_hotkey(hwnd: int, *vks: int) -> bool:
-    """Send a modifier+key chord (e.g. Ctrl+V, Shift+Enter, Ctrl+A) directly to hwnd WITHOUT SetForegroundWindow!"""
+    """Send a modifier+key chord (e.g. Ctrl+V, Shift+Enter) directly to Zalo WITHOUT interfering with user's typing."""
     if not hwnd or not vks:
         return False
     if len(vks) == 1:
         return bg_press_key(hwnd, vks[0])
 
-    h = wintypes.HWND(hwnd)
+    target = resolve_bg_input_hwnd(hwnd)
+    is_render_child = target != int(hwnd)
+    h = wintypes.HWND(target)
     modifiers = vks[:-1]
     key_vk = int(vks[-1])
 
@@ -398,6 +545,14 @@ def bg_send_hotkey(hwnd: int, *vks: int) -> bool:
             attached = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
         got_state = bool(user32.GetKeyboardState(ctypes.byref(orig_state)))
         mod_state = KEYSTATE_256(*orig_state) if got_state else KEYSTATE_256()
+        # ISOLATION: Explicitly clear ALL modifier keys first so user holding Shift/Ctrl/Alt in Chrome
+        # can NEVER corrupt Zalo's Ctrl+V or Shift+Enter chord!
+        for clear_vk in (
+            VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+            VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
+            VK_MENU, VK_LMENU, VK_RMENU,
+        ):
+            mod_state[clear_vk] = 0
         for mod_vk in modifiers:
             m = int(mod_vk)
             if 0 <= m < 256:
@@ -411,7 +566,8 @@ def bg_send_hotkey(hwnd: int, *vks: int) -> bool:
         user32.SetKeyboardState(ctypes.byref(mod_state))
 
         res = ctypes.c_size_t()
-        user32.SendMessageTimeoutW(h, WM_ACTIVATE, WA_ACTIVE, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+        if not is_render_child:
+            user32.SendMessageTimeoutW(h, WM_ACTIVATE, WA_ACTIVE, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
         user32.SendMessageTimeoutW(h, WM_SETFOCUS, 0, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
 
         # Send modifier KEYDOWN first so Chromium's internal accelerator/modifier tracker sees it
@@ -451,11 +607,14 @@ def bg_send_hotkey(hwnd: int, *vks: int) -> bool:
 
 
 def bg_type_text(hwnd: int, text: str, pace_seconds: float = 0.0) -> bool:
-    """Send UTF-16 text directly to hwnd via WM_CHAR WITHOUT touching clipboard, cursor, or Virtual Desktop."""
+    """Send UTF-16 text directly to Chromium render child (or hwnd) via WM_CHAR WITHOUT clipboard or focus stealing."""
     if not hwnd or not text:
         return False
-    h = wintypes.HWND(hwnd)
-    user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
+    target = resolve_bg_input_hwnd(hwnd)
+    is_render_child = target != int(hwnd)
+    h = wintypes.HWND(target)
+    if not is_render_child:
+        user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
     user32.PostMessageW(h, WM_SETFOCUS, 0, 0)
     for ch in text.replace("\r\n", "\n"):
         utf16 = ch.encode("utf-16-le")
@@ -554,21 +713,44 @@ def _send_inputs(inputs: list[INPUT]) -> None:
 
 
 def find_zalo_hwnd() -> Optional[int]:
-    """Find a top-level Zalo PC Electron window (even when hidden/minimized to system tray)."""
-    found: list[int] = []
+    """Find the real Zalo.exe main Electron window (works when small, behind browser, minimized, or in tray).
+
+    CRITICAL: Strictly verifies owning executable == 'zalo.exe' so browser tabs (Chrome/Edge) or IDEs
+    with 'Zalo' in their window title are NEVER mistaken for Zalo PC!
+    """
+    candidates: list[tuple[int, int, int, int, int]] = []
 
     def _cb(hwnd, _lparam):
         try:
             cls_buf = ctypes.create_unicode_buffer(128)
-            txt_buf = ctypes.create_unicode_buffer(256)
             user32.GetClassNameW(hwnd, cls_buf, 128)
+            if cls_buf.value != "Chrome_WidgetWin_1":
+                return True
+            ihwnd = int(hwnd)
+            if not is_zalo_process_hwnd(ihwnd):
+                return True
+            txt_buf = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(hwnd, txt_buf, 256)
-            if cls_buf.value == "Chrome_WidgetWin_1" and "zalo" in txt_buf.value.lower():
-                r = RECT()
-                user32.GetWindowRect(hwnd, ctypes.byref(r))
-                if (r.right - r.left) >= 480 and (r.bottom - r.top) >= 360:
-                    found.append(int(hwnd))
-                    return False
+            title = (txt_buf.value or "").strip()
+            tlow = title.lower()
+            # Ignore internal Electron background worker / splash windows
+            if tlow == "shared worker" or (tlow and "zalo" not in tlow):
+                return True
+            nl, nt, nr, nb = get_window_normal_rect(ihwnd)
+            nw, nh = max(0, nr - nl), max(0, nb - nt)
+            # Also check current rect in case GetWindowPlacement wasn't initialized
+            cl, ct, cr, cb = get_window_rect(ihwnd)
+            cw, ch = max(0, cr - cl), max(0, cb - ct)
+            eff_w = max(nw, cw)
+            eff_h = max(nh, ch)
+            # Main Zalo window is at least 360x280 (ignores tiny 528x125 splash/popup helpers)
+            if eff_w < 360 or eff_h < 280:
+                return True
+            has_render = 1 if find_render_child_hwnd(ihwnd) else 0
+            is_vis = 1 if user32.IsWindowVisible(hwnd) else 0
+            title_ok = 1 if tlow.startswith("zalo") else 0
+            area = eff_w * eff_h
+            candidates.append((has_render, is_vis, title_ok, area, ihwnd))
         except Exception:
             pass
         return True
@@ -577,7 +759,10 @@ def find_zalo_hwnd() -> Optional[int]:
         user32.EnumWindows(WNDENUMPROC(_cb), 0)
     except Exception:
         return None
-    return found[0] if found else None
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][4]
 
 
 def find_render_child_hwnd(parent_hwnd: int) -> int:
