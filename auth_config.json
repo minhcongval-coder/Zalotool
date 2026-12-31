@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "username": "MinhCongVippro",
+  "password_hash": "pbkdf2_sha256$200000$50cb960b78d07bb098d6e6e3e3237ea7$d70b0ee7124054a7800f4dfa2fe7af099c60e06ee2ea01d0f55661b15b2d358d",
+  "password_version": 1,
+  "updated_at": "2026-12-31 10:44:53",
+  "updated_by": "LAPTOP-1GT6GEJK",
+  "blocked_devices": [],
+  "telemetry_topic": "tzcn_sync_04a4f8c6dd4aa3c4a16975753c05d865",
+  "custom_telemetry_url": "",
+  "owner_notice": ""
+}
