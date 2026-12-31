@@ -34,6 +34,8 @@ ALLOWED_ROOT_FILES = (
     "HUONG_DAN_SU_DUNG.txt",
     "1_Cai_Dat_Moi_Truong.bat",
     "2_Mo_Tool_Zalo.bat",
+    "1_Cai_Dat_Moi_Truong_MacBook.command",
+    "2_Mo_Tool_Zalo_MacBook.command",
 )
 ALLOWED_CODE_DIRS = ("core", "ui")
 REQUIRED_ARCHIVE_FILES = ("main.py", "core/zalo_driver.py", "ui/main_window.py")
@@ -248,7 +250,11 @@ def collect_clean_publish_files(base_dir: Path) -> Dict[str, bytes]:
     for fname in ALLOWED_ROOT_FILES:
         p = root / fname
         if p.is_file():
-            files[fname] = p.read_bytes()
+            raw = p.read_bytes()
+            # Ensure macOS .command shell scripts always use clean Unix LF (\n) line endings!
+            if fname.endswith(".command"):
+                raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            files[fname] = raw
     for dname in ALLOWED_CODE_DIRS:
         d = root / dname
         if d.is_dir():
@@ -623,9 +629,16 @@ def apply_update_from_zip(
     for rel, content in sorted(extracted_files.items()):
         dst = root / Path(rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
+        if rel.endswith(".command"):
+            content = content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         tmp = dst.with_name(dst.name + ".upd_tmp")
         tmp.write_bytes(content)
         os.replace(tmp, dst)
+        if rel.endswith(".command") and os.name != "nt":
+            try:
+                os.chmod(dst, 0o755)
+            except OSError:
+                pass
         updated_files.append(rel)
 
     new_manifest = read_local_manifest(root)
@@ -1084,9 +1097,22 @@ def export_clean_share_archive(
         out = out.with_suffix(".zip")
 
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        now_tuple = datetime.now().timetuple()[:6]
         for rel, raw in sorted(files.items()):
-            zf.writestr(f"{folder_name}/{rel}", raw)
+            arcname = f"{folder_name}/{rel}"
+            zinfo = zipfile.ZipInfo(arcname, date_time=now_tuple)
+            zinfo.compress_type = zipfile.ZIP_DEFLATED
+            zinfo.create_system = 3  # Unix POSIX permissions so macOS Finder preserves +x on .command scripts!
+            if rel.endswith(".command"):
+                raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                zinfo.external_attr = (0o100755 << 16)
+            else:
+                zinfo.external_attr = (0o100644 << 16)
+            zf.writestr(zinfo, raw)
         # Preserve empty data/ and reports/ directories cleanly
-        zf.writestr(f"{folder_name}/data/", b"")
-        zf.writestr(f"{folder_name}/reports/", b"")
+        for empty_dir in (f"{folder_name}/data/", f"{folder_name}/reports/"):
+            dinfo = zipfile.ZipInfo(empty_dir, date_time=now_tuple)
+            dinfo.create_system = 3
+            dinfo.external_attr = (0o040755 << 16) | 0x10
+            zf.writestr(dinfo, b"")
     return out

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-from ctypes import wintypes
 import gc
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -17,7 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-import uiautomation as uia
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
+
+if IS_WINDOWS:
+    from ctypes import wintypes
+    import uiautomation as uia
+else:
+    wintypes = None  # type: ignore[assignment]
+    uia = None  # type: ignore[assignment]
 
 from core.campaign_store import MAX_IMAGES_PER_MESSAGE, detect_zalo_exe_path, select_images_from_folder
 from core.win32_input import (
@@ -36,6 +44,7 @@ from core.win32_input import (
     bg_move_cursor,
     bg_press_key,
     bg_send_hotkey,
+    bg_send_wm_paste,
     bg_type_multiline_text,
     bg_type_text,
     bring_window_to_front,
@@ -63,21 +72,24 @@ WM_GETOBJECT = 0x003D
 OBJID_CLIENT = -4
 RPC_E_CHANGED_MODE = -2147417850
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
-user32.FindWindowExW.restype = wintypes.HWND
-user32.SendMessageTimeoutW.argtypes = [
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.WPARAM,
-    wintypes.LPARAM,
-    wintypes.UINT,
-    wintypes.UINT,
-    ctypes.POINTER(ctypes.c_size_t),
-]
-user32.SendMessageTimeoutW.restype = ctypes.c_size_t
-user32.IsWindow.argtypes = [wintypes.HWND]
-user32.IsWindow.restype = wintypes.BOOL
+if IS_WINDOWS:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+else:
+    user32 = None  # type: ignore[assignment]
 
 _UIA_COM_LOCK = threading.RLock()
 _UIA_MTA_REFS = 0
@@ -85,6 +97,8 @@ _UIA_MTA_REFS = 0
 
 def reset_uia_client() -> None:
     """Safely drop the cached uiautomation COM client singleton."""
+    if not IS_WINDOWS or uia is None:
+        return
     try:
         uia.uiautomation._AutomationClient._instance = None
     except Exception:
@@ -93,7 +107,11 @@ def reset_uia_client() -> None:
 
 @contextlib.contextmanager
 def uia_com_scope():
-    """Initialize COM in MTA for UIAutomation and clean up COM objects before CoUninitialize."""
+    """Initialize COM in MTA for UIAutomation on Windows; clean no-op on macOS/Linux."""
+    if not IS_WINDOWS:
+        yield
+        return
+
     import comtypes
 
     global _UIA_MTA_REFS
@@ -1264,14 +1282,19 @@ class ZaloDriver:
             return
         send_hotkey(*vks)
 
-    def _with_preserved_clipboard(self, action_fn: Callable[[], None]) -> None:
-        """Run a background clipboard paste on Zalo WITHOUT stealing focus and never clobbering user's new Ctrl+C!"""
+    def _with_preserved_clipboard(self, action_fn: Callable[[], None], settle_wait: float = 0.24) -> None:
+        """Run a background clipboard paste on Zalo WITHOUT stealing focus and never clobbering user's new Ctrl+C!
+
+        Holds the pasted payload on clipboard for `settle_wait` (~240ms) so Electron/Chromium's asynchronous
+        background renderer ALWAYS completes reading CF_UNICODETEXT / CF_HDROP before previous clipboard is restored!
+        """
         prev_clip = get_clipboard_text()
         seq_after_action = None
         try:
             action_fn()
             seq_after_action = get_clipboard_sequence_number()
-            time.sleep(0.06)
+            if settle_wait > 0:
+                time.sleep(settle_wait)
         finally:
             if prev_clip is not None:
                 try:
@@ -1391,19 +1414,77 @@ class ZaloDriver:
 
                 self._with_preserved_clipboard(_silent_bg_paste)
 
-    def _paste_into_chat_composer_text(self, message_text: str) -> None:
-        """Enter multiline/emoji message into #richInput 100% silently in background (ZERO window pop, ZERO user-clipboard leak!)."""
+    def _composer_has_pasted_text(self) -> bool:
+        """Return True when #richInput holds pasted text (Zalo shows the blue Send glyph \ued1f or non-empty input)."""
+        _comp, snaps = self._scan_composer(max_nodes=450, max_depth=20)
+        if any(self.SEND_BTN_GLYPH in (s.name or "") for s in snaps):
+            return True
+        for s in snaps:
+            if s.automation_id in ("richInput", "chat-input-content-id") and s.control is not None:
+                val = self._read_edit_value(s.control)
+                if val and val.strip():
+                    return True
+        return False
+
+    def _wait_composer_has_text(self, timeout: float = 0.65) -> bool:
+        """Poll composer briefly until Chromium finishes rendering the pasted exact-form message."""
+        if self._composer_has_pasted_text():
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            self._sleep(0.14)
+            if self._composer_has_pasted_text():
+                return True
+        return False
+
+    def _paste_via_composer_context_menu(self, message_text: str) -> bool:
+        """Pure-clipboard 1-shot fallback: right-click #richInput and click 'Dán'/'Paste' (NEVER types line-by-line!)."""
+        inp = self._find_by_automation_id("richInput", max_depth=26) or self._find_by_automation_id(
+            "chat-input-content-id", max_depth=26
+        )
+        if inp is None:
+            return False
+        click_x = inp.rect[0] + min(int(120 * self._dpi), max(20, inp.width // 3))
+        click_y = inp.center[1]
+        pasted_holder = [False]
+
+        def _do_ctx_paste():
+            if not set_clipboard_text(message_text):
+                return
+            seq_set = get_clipboard_sequence_number()
+            bg_click_at(self._hwnd, click_x, click_y, button="right")
+            self._sleep(0.28)
+            snaps = self._scan_window(max_nodes=850, max_depth=24)
+            paste_item = self._find_exact_in_snaps(snaps, ("dán", "paste", "dán văn bản thuần", "paste as plain text"))
+            if paste_item is None:
+                self._press_zalo_key(VK_ESCAPE)
+                return
+            cur_seq = get_clipboard_sequence_number()
+            if seq_set and cur_seq and cur_seq != seq_set:
+                self._press_zalo_key(VK_ESCAPE)
+                return
+            self._click_popover_item(paste_item)
+            pasted_holder[0] = True
+
+        self._with_preserved_clipboard(_do_ctx_paste, settle_wait=0.30)
+        return pasted_holder[0]
+
+    def _paste_into_chat_composer_text(self, message_text: str) -> bool:
+        """Paste the ENTIRE formatted message into #richInput in ONE atomic clipboard paste (NEVER types line-by-line!).
+
+        Preserves exact multiline form, bullet points, blank lines, and emojis cleanly with 0 focus steal
+        and 0 user-clipboard leakage.
+        """
         if not self._use_bg_win32():
             paste_text(message_text)
-            return
+            return True
 
-        # Focus chat composer FIRST (BEFORE touching clipboard!) so clipboard hold window is only ~25ms!
+        # Focus chat composer FIRST (BEFORE touching clipboard!) so clipboard hold window is minimal
         self._focus_chat_composer()
         self._sleep(0.10)
 
-        # Tier 1: Atomic silent background Ctrl+V with sequence guard (if user pressed Ctrl+C in Chrome during the 25ms gap,
-        # NEVER paste user's private clipboard into a customer's chat — re-set cleanly instead!)
-        def _silent_paste():
+        # Tier 1: Atomic silent background Ctrl+V on render child with clipboard sequence guard & 260ms hold
+        def _silent_paste_tier1():
             for _attempt in range(2):
                 if not set_clipboard_text(message_text):
                     return
@@ -1415,17 +1496,38 @@ class ZaloDriver:
                 bg_send_hotkey(self._hwnd, VK_CONTROL, VK_V)
                 return
 
-        self._with_preserved_clipboard(_silent_paste)
-        self._sleep(0.26)
+        self._with_preserved_clipboard(_silent_paste_tier1, settle_wait=0.26)
+        self._sleep(0.22)
+        if self._wait_composer_has_text(timeout=0.55):
+            return True
 
-        # Self-verify: when text lands in #richInput, Zalo immediately displays the blue Send button (\ued1f)!
-        _comp, snaps = self._scan_composer(max_nodes=450, max_depth=20)
-        has_send_btn = any(self.SEND_BTN_GLYPH in (s.name or "") for s in snaps)
-        if not has_send_btn:
-            # Tier 2: Emoji-paced pure WM_CHAR + Shift+Enter background typing (ZERO clipboard, ZERO SetForegroundWindow!)
-            self._focus_chat_composer()
-            self._sleep(0.12)
-            bg_type_multiline_text(self._hwnd, message_text)
+        # Tier 2: Re-focus #richInput + clear any partial state + top-level Ctrl+V & WM_PASTE (still 1-shot exact form!)
+        self._focus_chat_composer()
+        self._sleep(0.10)
+
+        def _silent_paste_tier2():
+            for _attempt in range(2):
+                if not set_clipboard_text(message_text):
+                    return
+                seq_set = get_clipboard_sequence_number()
+                time.sleep(0.025)
+                cur_seq = get_clipboard_sequence_number()
+                if seq_set and cur_seq and cur_seq != seq_set:
+                    continue
+                bg_send_hotkey(self._hwnd, VK_CONTROL, VK_V, use_render_child=False)
+                time.sleep(0.04)
+                bg_send_wm_paste(self._hwnd, use_render_child=True)
+                return
+
+        self._with_preserved_clipboard(_silent_paste_tier2, settle_wait=0.30)
+        self._sleep(0.24)
+        if self._wait_composer_has_text(timeout=0.65):
+            return True
+
+        # Tier 3: Silent Right-Click -> 'Dán' / 'Paste' menu on #richInput (pure 1-shot paste, NEVER line-by-line typing!)
+        self._paste_via_composer_context_menu(message_text)
+        self._sleep(0.24)
+        return self._wait_composer_has_text(timeout=0.65)
 
     def _paste_into_chat_composer_files(self, file_paths: List[Path]) -> bool:
         """Paste CF_HDROP image batch into #richInput 100% silently in background (atomic sequence guard, ZERO window pop!)."""
@@ -3166,9 +3268,17 @@ class ZaloDriver:
         # Clear any leftover unsent tray items before composing text
         self._clear_stale_image_tray()
 
-        # STEP A: Send TEXT message FIRST (and auto-dismiss Zalo's phone contact card preview!)
+        # STEP A: Paste EXACT formatted text message in 1 shot (NEVER typed paragraph-by-paragraph!)
+        # and auto-dismiss Zalo's phone contact card preview before sending!
         self._focus_chat_composer()
-        self._paste_into_chat_composer_text(message_text)
+        pasted_ok = self._paste_into_chat_composer_text(message_text)
+        if self._win_ctrl is not None and pasted_ok is False:
+            self._log("  -> ⚠️ Không dán được đúng form nội dung vào ô nhập Zalo — dừng, không thực hiện bước tiếp theo!")
+            return SendMessageResult(
+                success=False,
+                blocked=False,
+                reason="Không dán được đúng form tin nhắn vào ô nhập Zalo — bỏ qua các bước tiếp theo",
+            )
         if self._dismiss_composer_contact_preview(message_text):
             self._focus_chat_composer()
         else:
@@ -4941,3 +5051,11 @@ class ZaloDriver:
         self._send_composer_and_verify(expect_tray_clear=False)
         target_label = verified_title or active_title or "My Documents"
         return True, f"Đã gửi báo cáo vào '{target_label}' trên Zalo"
+
+
+Win32ZaloDriver = ZaloDriver
+
+if IS_MACOS:
+    from core.macos_zalo_driver import MacOSZaloDriver
+
+    ZaloDriver = MacOSZaloDriver  # type: ignore[misc,assignment]

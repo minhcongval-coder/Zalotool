@@ -10,14 +10,15 @@ import traceback
 from pathlib import Path
 from typing import Optional, Tuple
 
-# Enable Per-Monitor DPI awareness before Qt initializes
-try:
-    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-except Exception:
+# Enable Per-Monitor DPI awareness on Windows before Qt initializes
+if sys.platform == "win32":
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
-        pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 

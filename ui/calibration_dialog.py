@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 import threading
 from typing import Dict, List
 
@@ -21,7 +22,9 @@ from PyQt6.QtWidgets import (
 from core.win32_input import VK_F8, get_cursor_pos, get_window_rect
 from core.zalo_driver import ZaloDriver, uia_com_scope
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
+user32 = ctypes.WinDLL("user32", use_last_error=True) if IS_WINDOWS else None
 
 
 CALIBRATION_TARGETS = [
@@ -179,11 +182,24 @@ class CalibrationDialog(QDialog):
         if not self._active_key or not self._active_hwnd:
             self._poll_timer.stop()
             return
-        state = user32.GetAsyncKeyState(VK_F8)
-        if state & 0x8000:
+        pressed = False
+        if IS_WINDOWS and user32 is not None:
+            pressed = bool(user32.GetAsyncKeyState(VK_F8) & 0x8000)
+        elif IS_MACOS:
+            from core.macos_input import mac_is_f8_pressed
+
+            pressed = mac_is_f8_pressed()
+        if pressed:
             self._poll_timer.stop()
-            x, y = get_cursor_pos()
-            l, t, r, b = get_window_rect(self._active_hwnd)
+            if IS_MACOS:
+                from core.macos_input import find_macos_zalo_window, mac_get_cursor_pos
+
+                x, y = mac_get_cursor_pos()
+                found = find_macos_zalo_window()
+                l, t, r, b = found[2] if found else (0, 0, 1280, 800)
+            else:
+                x, y = get_cursor_pos()
+                l, t, r, b = get_window_rect(self._active_hwnd)
             w = max(1, r - l)
             h = max(1, b - t)
             rx = round((x - l) / w, 4)

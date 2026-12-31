@@ -102,7 +102,7 @@ APP_STYLESHEET = """
 QMainWindow, QWidget {
     background-color: #F4F6FA;
     color: #1D2939;
-    font-family: "Segoe UI", Arial, sans-serif;
+    font-family: "Segoe UI", -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
     font-size: 12px;
 }
 QGroupBox {

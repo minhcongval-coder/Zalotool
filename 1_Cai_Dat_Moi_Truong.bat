@@ -102,7 +102,7 @@ if errorlevel 1 (
 echo.
 
 echo [4/4] Dang kiem tra toan bo thu vien va module cua Tool...
-"%VENV_PY%" -c "import PyQt6, openpyxl, xlrd, PIL, uiautomation, comtypes; import core.vn_parser, core.campaign_store, core.campaign_worker, core.exporter, core.win32_input, core.zalo_driver, ui.main_window; print('  [OK] Tat ca thu vien va module cua TOOL ZALO CA NHAN da san sang 100%%!')"
+"%VENV_PY%" -c "import PyQt6, openpyxl, xlrd, PIL, uiautomation, comtypes; import core.auth_manager, core.vn_parser, core.campaign_store, core.campaign_worker, core.exporter, core.win32_input, core.zalo_driver, ui.login_dialog, ui.main_window; print('  [OK] Tat ca thu vien va module cua TOOL ZALO CA NHAN da san sang 100%%!')"
 if errorlevel 1 (
     echo.
     echo [LOI] Kiem tra module bi loi! Hay chup man hinh nay de ho tro.

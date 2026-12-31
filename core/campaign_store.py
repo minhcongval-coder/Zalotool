@@ -373,7 +373,21 @@ class CampaignState:
 
 
 def detect_zalo_exe_path() -> str:
-    """Dynamically locate Zalo.exe on ANY Windows PC regardless of Windows username or install directory."""
+    """Dynamically locate Zalo Desktop on Windows (Zalo.exe) OR macOS (/Applications/Zalo.app)."""
+    import sys as _sys
+
+    if _sys.platform == "darwin":
+        for cand in (
+            Path("/Applications/Zalo.app"),
+            Path.home() / "Applications" / "Zalo.app",
+        ):
+            try:
+                if cand.exists():
+                    return str(cand)
+            except Exception:
+                continue
+        return "/Applications/Zalo.app"
+
     candidates: List[Path] = []
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app:

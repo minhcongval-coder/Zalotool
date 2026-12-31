@@ -1,7 +1,7 @@
 {
-  "version": "1.3.0",
+  "version": "1.3.1",
   "released_at": "2026-12-31",
   "github_repo": "minhcongval-coder/zalotool",
   "branch": "main",
-  "changelog": "v1.3.0:\n- Bắt buộc đăng nhập tài khoản xác thực trực tuyến khi cài mới hoặc cập nhật Tool trên máy bạn bè.\n- Bổ sung cửa sổ Quản lý Tài khoản & Theo dõi máy đã cài (CHỈ hiện trên Bản Chính Chủ Tool): xem danh sách máy, đặt ghi chú, khóa/mở khóa máy từ xa và đổi mật khẩu đồng bộ tức thì lên GitHub (máy bạn bè phải nhập mật khẩu mới mới mở được Tool).\n- Nâng cấp nhập NHIỀU file Excel (.xlsx/.xlsm/.xls)/CSV/TXT cùng lúc (quét chọn nhiều file + kéo thả + chọn Gộp thêm giữ tiến độ cũ), tự sửa font tiếng Việt & nhận dạng chuẩn Tên + SĐT Việt Nam.\n- Cách ly chuột/bàn phím/clipboard ở chế độ nền và sửa triệt để lỗi nhận nhầm chữ cái đại diện avatar (L0/V0)."
+  "changelog": "v1.3.1:\n- Nâng cấp gửi tin nhắn: dán nguyên form nội dung 1 lần duy nhất (Ctrl+V / Cmd+V + WM_PASTE / Dán), loại bỏ hoàn toàn kiểu gõ tách từng đoạn văn; chỉ chạy tiếp ảnh -> lưu tên+SĐT -> Phân loại -> Kết bạn sau khi dán & gửi tin thành công.\n- Hỗ trợ đầy đủ MacBook (macOS Apple Silicon M1/M2/M3/M4 & Intel): trình điều khiển native AXUIElement/Quartz/NSPasteboard + bộ cài đặt & mở Tool 1-chạm 1_Cai_Dat_Moi_Truong_MacBook.command và 2_Mo_Tool_Zalo_MacBook.command.\n- Đăng nhập 1 lần (User + Mật khẩu) và tự lưu phiên gắn phần cứng để các lần mở sau vào thẳng Tool (tự khóa nếu Chủ Tool đổi mật khẩu mới)."
 }

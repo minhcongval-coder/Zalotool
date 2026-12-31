@@ -97,13 +97,38 @@ def _read_windows_machine_guid() -> str:
     return ""
 
 
+def _read_macos_hardware_uuid() -> str:
+    """Read stable macOS IOPlatformUUID via ioreg so MacBooks get a hardware-bound device_id."""
+    if os.name == "nt":
+        return ""
+    try:
+        import re as _re
+        import subprocess as _sp
+
+        proc = _sp.run(
+            ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        m = _re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', proc.stdout or "")
+        if m:
+            return m.group(1).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def get_device_id() -> str:
     """Compute a stable, hardware-bound 16-char uppercase machine ID (e.g. 'A3F9-82C1-4E0B-7D12')."""
     guid = _read_windows_machine_guid()
+    mac_uuid = "" if guid else _read_macos_hardware_uuid()
     host = (socket.gethostname() or "").strip().lower()
     arch = (platform.machine() or "").strip().lower()
     if guid:
         seed = f"tzcn-win-guid|{guid.lower()}|{arch}"
+    elif mac_uuid:
+        seed = f"tzcn-mac-uuid|{mac_uuid.lower()}|{arch}"
     else:
         seed = f"tzcn-fallback|{host}|{platform.node().lower()}|{arch}"
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16].upper()
