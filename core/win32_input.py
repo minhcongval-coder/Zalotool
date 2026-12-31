@@ -51,6 +51,9 @@ MK_RBUTTON = 0x0002
 MAPVK_VK_TO_VSC = 0
 SMTO_ABORTIFHUNG = 0x0002
 
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
 VK_LSHIFT = 0xA0
 VK_RSHIFT = 0xA1
 VK_LCONTROL = 0xA2
@@ -286,6 +289,8 @@ user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEM
 user32.GetWindowPlacement.restype = wintypes.BOOL
 user32.GetClipboardSequenceNumber.argtypes = []
 user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = wintypes.SHORT
 if hasattr(user32, "GetDpiForWindow"):
     user32.GetDpiForWindow.argtypes = [wintypes.HWND]
     user32.GetDpiForWindow.restype = wintypes.UINT
@@ -461,6 +466,29 @@ def bg_move_cursor(hwnd: int, screen_x: int, screen_y: int) -> bool:
     return True
 
 
+_ISOLATED_CLEAR_VKS = (
+    VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+    VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
+    VK_MENU, VK_LMENU, VK_RMENU,
+    VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
+)
+
+
+def has_physical_modifier_pressed() -> bool:
+    """Return True if the user is physically holding Ctrl, Shift, or Alt (e.g. while working in Chrome/Office)."""
+    try:
+        for vk in (
+            VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+            VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
+            VK_MENU, VK_LMENU, VK_RMENU,
+        ):
+            if int(user32.GetAsyncKeyState(int(vk)) or 0) & 0x8000:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def bg_click_at(
     hwnd: int,
     screen_x: int,
@@ -468,7 +496,7 @@ def bg_click_at(
     button: str = "left",
     activate: bool = False,
 ) -> bool:
-    """Click client coordinates inside Chromium render child (or hwnd) via PostMessageW WITHOUT stealing focus or mouse."""
+    """Click client coordinates inside Chromium render child (or hwnd) WITHOUT stealing focus, mouse, or user modifiers."""
     if not hwnd:
         return False
     target = resolve_bg_input_hwnd(hwnd)
@@ -478,6 +506,57 @@ def bg_click_at(
     if not user32.ScreenToClient(h, ctypes.byref(pt)):
         return False
     lp = _make_lparam(pt.x, pt.y)
+
+    # ISOLATION: If user is holding Shift/Ctrl/Alt in another app right now, isolate Zalo's thread keyboard state
+    # and send synchronously so Chromium NEVER misinterprets a normal click as Ctrl+Click / Shift+Click!
+    if has_physical_modifier_pressed():
+        cur_tid = kernel32.GetCurrentThreadId()
+        target_tid = user32.GetWindowThreadProcessId(h, None)
+        attached = False
+        orig_state = KEYSTATE_256()
+        got_state = False
+        try:
+            if target_tid and target_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+            got_state = bool(user32.GetKeyboardState(ctypes.byref(orig_state)))
+            clean_state = KEYSTATE_256(*orig_state) if got_state else KEYSTATE_256()
+            for clear_vk in _ISOLATED_CLEAR_VKS:
+                clean_state[clear_vk] = 0
+            user32.SetKeyboardState(ctypes.byref(clean_state))
+
+            res = ctypes.c_size_t()
+            if activate:
+                if not is_render_child:
+                    user32.SendMessageTimeoutW(h, WM_ACTIVATE, WA_ACTIVE, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+                user32.SendMessageTimeoutW(h, WM_SETFOCUS, 0, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+            user32.SendMessageTimeoutW(h, WM_MOUSEMOVE, 0, lp, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+            time.sleep(0.015)
+            if button == "right":
+                user32.SendMessageTimeoutW(h, WM_RBUTTONDOWN, MK_RBUTTON, lp, SMTO_ABORTIFHUNG, 600, ctypes.byref(res))
+                time.sleep(0.03)
+                user32.SendMessageTimeoutW(h, WM_RBUTTONUP, 0, lp, SMTO_ABORTIFHUNG, 600, ctypes.byref(res))
+                time.sleep(0.04)
+                screen_lp = _make_lparam(int(screen_x), int(screen_y))
+                user32.PostMessageW(h, WM_CONTEXTMENU, int(target), screen_lp)
+            else:
+                user32.SendMessageTimeoutW(h, WM_LBUTTONDOWN, MK_LBUTTON, lp, SMTO_ABORTIFHUNG, 600, ctypes.byref(res))
+                time.sleep(0.03)
+                user32.SendMessageTimeoutW(h, WM_LBUTTONUP, 0, lp, SMTO_ABORTIFHUNG, 600, ctypes.byref(res))
+            return True
+        except Exception:
+            pass
+        finally:
+            if got_state:
+                try:
+                    user32.SetKeyboardState(ctypes.byref(orig_state))
+                except Exception:
+                    pass
+            if attached:
+                try:
+                    user32.AttachThreadInput(cur_tid, target_tid, False)
+                except Exception:
+                    pass
+
     if activate:
         if not is_render_child:
             user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
@@ -501,17 +580,57 @@ def bg_click_at(
     return True
 
 
-def bg_press_key(hwnd: int, vk: int) -> bool:
-    """Send a key press directly to Chromium render child (or hwnd) via PostMessageW WITHOUT stealing focus or user keys."""
+def bg_press_key(hwnd: int, vk: int, use_render_child: bool = True) -> bool:
+    """Send a key press directly to Chromium render child (or hwnd) WITHOUT stealing focus or being affected by user's keys."""
     if not hwnd:
         return False
-    target = resolve_bg_input_hwnd(hwnd)
+    target = resolve_bg_input_hwnd(hwnd) if use_render_child else int(hwnd)
     is_render_child = target != int(hwnd)
     h = wintypes.HWND(target)
     scan = int(user32.MapVirtualKeyW(int(vk), MAPVK_VK_TO_VSC)) & 0xFF
     ext = 1 if vk in (VK_END, VK_DELETE) else 0
     lp_down = 1 | (scan << 16) | (ext << 24)
     lp_up = 1 | (scan << 16) | (ext << 24) | (1 << 30) | (1 << 31)
+
+    # ISOLATION: If user is holding Shift/Ctrl/Alt in another app (e.g. typing CAPS or Ctrl+C in Chrome),
+    # isolate Zalo's thread keyboard state synchronously so Enter NEVER turns into Shift+Enter or Esc into Ctrl+Esc!
+    if has_physical_modifier_pressed():
+        cur_tid = kernel32.GetCurrentThreadId()
+        target_tid = user32.GetWindowThreadProcessId(h, None)
+        attached = False
+        orig_state = KEYSTATE_256()
+        got_state = False
+        try:
+            if target_tid and target_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+            got_state = bool(user32.GetKeyboardState(ctypes.byref(orig_state)))
+            clean_state = KEYSTATE_256(*orig_state) if got_state else KEYSTATE_256()
+            for clear_vk in _ISOLATED_CLEAR_VKS:
+                clean_state[clear_vk] = 0
+            user32.SetKeyboardState(ctypes.byref(clean_state))
+
+            res = ctypes.c_size_t()
+            if not is_render_child:
+                user32.SendMessageTimeoutW(h, WM_ACTIVATE, WA_ACTIVE, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+            user32.SendMessageTimeoutW(h, WM_SETFOCUS, 0, 0, SMTO_ABORTIFHUNG, 400, ctypes.byref(res))
+            user32.SendMessageTimeoutW(h, WM_KEYDOWN, int(vk), lp_down, SMTO_ABORTIFHUNG, 800, ctypes.byref(res))
+            time.sleep(0.02)
+            user32.SendMessageTimeoutW(h, WM_KEYUP, int(vk), lp_up, SMTO_ABORTIFHUNG, 800, ctypes.byref(res))
+            return True
+        except Exception:
+            pass
+        finally:
+            if got_state:
+                try:
+                    user32.SetKeyboardState(ctypes.byref(orig_state))
+                except Exception:
+                    pass
+            if attached:
+                try:
+                    user32.AttachThreadInput(cur_tid, target_tid, False)
+                except Exception:
+                    pass
+
     if not is_render_child:
         user32.PostMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0)
     user32.PostMessageW(h, WM_SETFOCUS, 0, 0)
@@ -545,13 +664,9 @@ def bg_send_hotkey(hwnd: int, *vks: int) -> bool:
             attached = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
         got_state = bool(user32.GetKeyboardState(ctypes.byref(orig_state)))
         mod_state = KEYSTATE_256(*orig_state) if got_state else KEYSTATE_256()
-        # ISOLATION: Explicitly clear ALL modifier keys first so user holding Shift/Ctrl/Alt in Chrome
-        # can NEVER corrupt Zalo's Ctrl+V or Shift+Enter chord!
-        for clear_vk in (
-            VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
-            VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
-            VK_MENU, VK_LMENU, VK_RMENU,
-        ):
+        # ISOLATION: Explicitly clear ALL modifier & mouse button states first so user holding Shift/Ctrl/Alt
+        # or dragging mouse in Chrome can NEVER corrupt Zalo's Ctrl+V or Shift+Enter chord!
+        for clear_vk in _ISOLATED_CLEAR_VKS:
             mod_state[clear_vk] = 0
         for mod_vk in modifiers:
             m = int(mod_vk)
@@ -867,7 +982,7 @@ def set_clipboard_text(text: str) -> bool:
 
 
 def get_clipboard_text() -> Optional[str]:
-    for _ in range(8):
+    for _ in range(12):
         if user32.OpenClipboard(None):
             try:
                 handle = user32.GetClipboardData(CF_UNICODETEXT)
@@ -882,7 +997,7 @@ def get_clipboard_text() -> Optional[str]:
                     kernel32.GlobalUnlock(handle)
             finally:
                 user32.CloseClipboard()
-        time.sleep(0.025)
+        time.sleep(0.03)
     return None
 
 

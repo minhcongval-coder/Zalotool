@@ -678,16 +678,27 @@ class CampaignRunner:
                     except (ZaloRateLimitError, ZaloNotLoggedInError, ZaloNotRunningError, ZaloAbortedError):
                         raise
                     except ZaloError as first_lookup_err:
-                        # Auto-recover once on transient UI/window/focus drift (e.g. Zalo resized/minimized mid-run)
+                        # Auto-recover once on transient UI/window/focus drift (e.g. Zalo resized/minimized/stuck modal)
                         self.on_log(
-                            f"  -> 🔄 Gặp lỗi thao tác ({first_lookup_err}) — tự kết nối lại Zalo PC và thử lại 1 lần..."
+                            f"  -> 🔄 Gặp lỗi thao tác ({first_lookup_err}) — tự kết nối lại & dọn giao diện Zalo, thử lại 1 lần..."
                         )
-                        if hasattr(self.driver, "release_uia_objects"):
+                        if hasattr(self.driver, "recover_ui_state"):
+                            try:
+                                self.driver.recover_ui_state()
+                            except (ZaloNotLoggedInError, ZaloNotRunningError, ZaloAbortedError):
+                                raise
+                            except Exception:
+                                if hasattr(self.driver, "release_uia_objects"):
+                                    try:
+                                        self.driver.release_uia_objects()
+                                    except Exception:
+                                        pass
+                        elif hasattr(self.driver, "release_uia_objects"):
                             try:
                                 self.driver.release_uia_objects()
                             except Exception:
                                 pass
-                        time.sleep(0.55)
+                        time.sleep(0.45)
                         lookup = self.driver.lookup_phone(cust.phone)
 
                     # Lookup completed cleanly -> reset consecutive UI-error counter & count 1 toward hourly search quota
@@ -1583,12 +1594,40 @@ class ZaloExistenceScanner:
                     continue
 
                 try:
-                    if hasattr(self.driver, "lookup_phone_fast"):
-                        lookup = self.driver.lookup_phone_fast(cust.phone, keep_modal_open=True)
-                    else:
-                        lookup = self.driver.lookup_phone(cust.phone)
+                    def _do_scan_lookup():
+                        if hasattr(self.driver, "lookup_phone_fast"):
+                            return self.driver.lookup_phone_fast(cust.phone, keep_modal_open=True)
+                        res_lk = self.driver.lookup_phone(cust.phone)
                         if hasattr(self.driver, "close_modals"):
                             self.driver.close_modals()
+                        return res_lk
+
+                    try:
+                        lookup = _do_scan_lookup()
+                    except (ZaloRateLimitError, ZaloNotLoggedInError, ZaloNotRunningError, ZaloAbortedError):
+                        raise
+                    except ZaloError as first_scan_err:
+                        self.on_log(
+                            f"  [#{idx + 1}] 🔄 Gặp lỗi thao tác ({first_scan_err}) — tự kết nối lại Zalo và thử quét lại 1 lần..."
+                        )
+                        if hasattr(self.driver, "recover_ui_state"):
+                            try:
+                                self.driver.recover_ui_state()
+                            except (ZaloNotLoggedInError, ZaloNotRunningError, ZaloAbortedError):
+                                raise
+                            except Exception:
+                                if hasattr(self.driver, "release_uia_objects"):
+                                    try:
+                                        self.driver.release_uia_objects()
+                                    except Exception:
+                                        pass
+                        elif hasattr(self.driver, "release_uia_objects"):
+                            try:
+                                self.driver.release_uia_objects()
+                            except Exception:
+                                pass
+                        time.sleep(0.45)
+                        lookup = _do_scan_lookup()
 
                     hourly_done += 1
                     consecutive_hourly_limits = 0

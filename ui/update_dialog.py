@@ -139,12 +139,14 @@ class UpdateDialog(QDialog):
         base_dir: Path,
         settings: CampaignSettings,
         store: DataStore,
+        is_owner: bool = True,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self.base_dir = Path(base_dir)
         self.settings = settings
         self.store = store
+        self.is_owner = bool(is_owner)
         self.manifest = read_local_manifest(self.base_dir)
         self.last_check: Optional[UpdateCheckResult] = None
         self.restart_requested: bool = False
@@ -183,7 +185,9 @@ class UpdateDialog(QDialog):
         # Tabs (escape '&&' so Qt renders literal '&' instead of Alt-shortcut underline)
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_client_update_tab(), "⬇ Kiểm tra && Cập nhật")
-        self.tabs.addTab(self._build_admin_publish_tab(), "🚀 Đẩy bản mới lên GitHub (Chủ Tool)")
+        self._admin_publish_tab = self._build_admin_publish_tab()
+        if self.is_owner:
+            self.tabs.addTab(self._admin_publish_tab, "🚀 Đẩy bản mới lên GitHub (Chủ Tool)")
         root.addWidget(self.tabs, stretch=1)
 
         # Progress bar + status

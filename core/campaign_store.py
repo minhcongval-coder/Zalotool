@@ -415,6 +415,7 @@ class CampaignSettings:
     auto_report_my_documents: bool = True  # Tự động gửi báo cáo vào 'My Documents' / 'Cloud của tôi' khi xong hoặc chạm giới hạn 00:00
     dry_run: bool = False
     image_folder: str = ""
+    last_import_dir: str = ""
     selected_template_name: str = ""
     default_salutation: str = "Anh/Chị"
     zalo_exe_path: str = field(default_factory=detect_zalo_exe_path)

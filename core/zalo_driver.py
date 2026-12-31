@@ -734,7 +734,15 @@ class ZaloDriver:
             return True  # Sidebar is already uncovered!
 
         hdr_snaps = self._scan_from_control(hdr.control, max_nodes=250, max_depth=18)
-        back_btn = next((s for s in hdr_snaps if self.COMPACT_BACK_GLYPH in (s.name or "")), None)
+        back_btn = next(
+            (
+                s for s in hdr_snaps
+                if self.COMPACT_BACK_GLYPH in (s.name or "")
+                or any(g in (s.name or "") for g in self.MODAL_BACK_GLYPHS)
+                or _norm_vi(_strip_pua(s.name)) in ("quay lại", "back")
+            ),
+            None,
+        )
         if back_btn is None:
             ava = next((s for s in hdr_snaps if s.automation_id == "ava_chat_box_view"), None)
             if ava is not None:
@@ -1263,11 +1271,11 @@ class ZaloDriver:
         try:
             action_fn()
             seq_after_action = get_clipboard_sequence_number()
-            time.sleep(0.12)
+            time.sleep(0.06)
         finally:
             if prev_clip is not None:
                 try:
-                    # Only restore old clipboard if user did NOT copy something new in Chrome during the ~120ms paste!
+                    # Only restore old clipboard if user did NOT copy something new in Chrome during the micro-paste!
                     cur_seq = get_clipboard_sequence_number()
                     if seq_after_action is None or cur_seq == seq_after_action or cur_seq == 0:
                         set_clipboard_text(prev_clip)
@@ -1384,32 +1392,43 @@ class ZaloDriver:
                 self._with_preserved_clipboard(_silent_bg_paste)
 
     def _paste_into_chat_composer_text(self, message_text: str) -> None:
-        """Enter multiline/emoji message into #richInput 100% silently in background (ZERO window pop, ZERO mouse move!)."""
+        """Enter multiline/emoji message into #richInput 100% silently in background (ZERO window pop, ZERO user-clipboard leak!)."""
         if not self._use_bg_win32():
             paste_text(message_text)
             return
 
-        # Tier 1: Silent background Ctrl+V via AttachThreadInput + SetKeyboardState + SendMessageTimeoutW
+        # Focus chat composer FIRST (BEFORE touching clipboard!) so clipboard hold window is only ~25ms!
+        self._focus_chat_composer()
+        self._sleep(0.10)
+
+        # Tier 1: Atomic silent background Ctrl+V with sequence guard (if user pressed Ctrl+C in Chrome during the 25ms gap,
+        # NEVER paste user's private clipboard into a customer's chat — re-set cleanly instead!)
         def _silent_paste():
-            if set_clipboard_text(message_text):
-                self._focus_chat_composer()
-                time.sleep(0.15)
+            for _attempt in range(2):
+                if not set_clipboard_text(message_text):
+                    return
+                seq_set = get_clipboard_sequence_number()
+                time.sleep(0.025)
+                cur_seq = get_clipboard_sequence_number()
+                if seq_set and cur_seq and cur_seq != seq_set:
+                    continue
                 bg_send_hotkey(self._hwnd, VK_CONTROL, VK_V)
+                return
 
         self._with_preserved_clipboard(_silent_paste)
-        self._sleep(0.28)
+        self._sleep(0.26)
 
         # Self-verify: when text lands in #richInput, Zalo immediately displays the blue Send button (\ued1f)!
         _comp, snaps = self._scan_composer(max_nodes=450, max_depth=20)
         has_send_btn = any(self.SEND_BTN_GLYPH in (s.name or "") for s in snaps)
         if not has_send_btn:
-            # Tier 2: Emoji-paced pure WM_CHAR + Shift+Enter background typing (ZERO SetForegroundWindow, ZERO Virtual Desktop jump!)
+            # Tier 2: Emoji-paced pure WM_CHAR + Shift+Enter background typing (ZERO clipboard, ZERO SetForegroundWindow!)
             self._focus_chat_composer()
             self._sleep(0.12)
             bg_type_multiline_text(self._hwnd, message_text)
 
     def _paste_into_chat_composer_files(self, file_paths: List[Path]) -> bool:
-        """Paste CF_HDROP image batch into #richInput 100% silently in background (ZERO window pop, ZERO mouse move!)."""
+        """Paste CF_HDROP image batch into #richInput 100% silently in background (atomic sequence guard, ZERO window pop!)."""
         if not self._use_bg_win32():
             if not set_clipboard_files(file_paths):
                 return False
@@ -1417,20 +1436,29 @@ class ZaloDriver:
             send_hotkey(VK_CONTROL, VK_V)
             return True
 
+        # Focus composer BEFORE touching clipboard so user's clipboard isn't held during UIA lookup!
+        self._focus_chat_composer()
+        self._sleep(0.10)
         ok_holder = [False]
 
         def _do_paste():
-            if set_clipboard_files(file_paths):
-                self._focus_chat_composer()
-                time.sleep(0.15)
+            for _attempt in range(2):
+                if not set_clipboard_files(file_paths):
+                    return
+                seq_set = get_clipboard_sequence_number()
+                time.sleep(0.03)
+                cur_seq = get_clipboard_sequence_number()
+                if seq_set and cur_seq and cur_seq != seq_set:
+                    continue
                 bg_send_hotkey(self._hwnd, VK_CONTROL, VK_V)
                 ok_holder[0] = True
+                return
 
         self._with_preserved_clipboard(_do_paste)
         return ok_holder[0]
 
     def _paste_into_chat_composer_image(self, img_file: Path) -> bool:
-        """Paste single CF_DIB fallback image into #richInput 100% silently in background (ZERO window pop!)."""
+        """Paste single CF_DIB fallback image into #richInput 100% silently in background (atomic sequence guard!)."""
         if not self._use_bg_win32():
             self._focus_chat_composer()
             if not set_clipboard_image(img_file):
@@ -1438,14 +1466,22 @@ class ZaloDriver:
             send_hotkey(VK_CONTROL, VK_V)
             return True
 
+        self._focus_chat_composer()
+        self._sleep(0.08)
         ok_holder = [False]
 
         def _do_paste():
-            if set_clipboard_image(img_file):
-                self._focus_chat_composer()
-                time.sleep(0.12)
+            for _attempt in range(2):
+                if not set_clipboard_image(img_file):
+                    return
+                seq_set = get_clipboard_sequence_number()
+                time.sleep(0.03)
+                cur_seq = get_clipboard_sequence_number()
+                if seq_set and cur_seq and cur_seq != seq_set:
+                    continue
                 bg_send_hotkey(self._hwnd, VK_CONTROL, VK_V)
                 ok_holder[0] = True
+                return
 
         self._with_preserved_clipboard(_do_paste)
         return ok_holder[0]
@@ -1456,6 +1492,50 @@ class ZaloDriver:
     def _clear_modals(self) -> None:
         self._press_zalo_key(VK_ESCAPE)
         time.sleep(0.10)
+        if self._win_ctrl is not None and self._hwnd and self._is_zl_modal_open():
+            # Fallback 1: Send Escape directly to top-level Chrome_WidgetWin_1 if render child ignored it
+            if self._use_bg_win32():
+                try:
+                    bg_press_key(self._hwnd, VK_ESCAPE, use_render_child=False)
+                except TypeError:
+                    bg_press_key(self._hwnd, VK_ESCAPE)
+                time.sleep(0.12)
+            # Fallback 2: Click/invoke explicit Close (X / 'Đóng' / 'Hủy') button inside stuck modal
+            if self._is_zl_modal_open():
+                modal_snaps = self._scan_modal(max_nodes=800, max_depth=24)
+                close_btn = next(
+                    (
+                        s for s in modal_snaps
+                        if any(g in (s.name or "") for g in self.CLOSE_PREVIEW_GLYPHS)
+                        or _norm_vi(_strip_pua(s.name)) in ("đóng", "hủy", "huỷ", "close", "cancel")
+                    ),
+                    None,
+                )
+                if close_btn is not None:
+                    self._click_snapshot(close_btn)
+                    time.sleep(0.16)
+
+    def recover_ui_state(self) -> None:
+        """Self-heal Zalo UI/UIA connection after any transient failure (resized, minimized, stuck modal, or wrong tab)."""
+        try:
+            self._clear_modals()
+        except Exception:
+            pass
+        self.release_uia_objects()
+        reset_uia_client()
+        gc.collect()
+        self._sleep(0.35)
+        self.ensure_zalo_ready()
+        self._clear_modals()
+        # Ensure Zalo is back on Messages tab (Alt+1) if neither search box nor chat header is visible
+        if self._win_ctrl is not None:
+            has_shell = (
+                self._find_by_automation_id("contact-search-input", max_depth=24) is not None
+                or self._find_by_automation_id("header", max_depth=24) is not None
+            )
+            if not has_shell:
+                self._send_zalo_hotkey(VK_MENU, VK_1)
+                self._sleep(0.35)
 
     # ------------------------------------------------------------------
     # Connection diagnostic & Label scanner
@@ -1753,6 +1833,10 @@ class ZaloDriver:
         # NEVER press Ctrl+F because Ctrl+F inside chat opens 'Tìm kiếm trong trò chuyện'!
         search_box = self._find_by_automation_id("contact-search-input", max_depth=26)
         add_target_snap: Optional[UIElementSnapshot] = None
+        if self._win_ctrl is not None:
+            cand_add = self._find_by_automation_id("btn_Main_AddFrd", max_depth=26)
+            if cand_add is not None and cand_add.automation_id == "btn_Main_AddFrd":
+                add_target_snap = cand_add
         add_target_pt: Optional[Tuple[int, int]] = None
 
         if search_box is not None:
@@ -1762,12 +1846,13 @@ class ZaloDriver:
                 min(r, search_box.rect[2] + int(115 * self._dpi)),
                 search_box.rect[3] + int(18 * self._dpi),
             )
-            add_target_snap = self._find_best_control(
-                (self.ADD_FRIEND_GLYPH, "thêm bạn", "add friend"),
-                region=btn_reg,
-                max_nodes=350,
-            )
-            add_target_pt = (search_box.rect[2] + int(24 * self._dpi), search_box.center[1])
+            if add_target_snap is None:
+                add_target_snap = self._find_best_control(
+                    (self.ADD_FRIEND_GLYPH, "thêm bạn", "add friend"),
+                    region=btn_reg,
+                    max_nodes=350,
+                )
+            add_target_pt = (min(r - int(12 * self._dpi), search_box.rect[2] + int(24 * self._dpi)), search_box.center[1])
 
         if add_target_snap is None:
             top_bar = (l, t, r, t + int(165 * self._dpi))
@@ -1840,6 +1925,9 @@ class ZaloDriver:
                 return
 
         if not self._is_add_friend_modal_open():
+            # Restore Messages tab (Alt+1) before raising so Zalo is never left stranded on Contacts tab!
+            self._send_zalo_hotkey(VK_MENU, VK_1)
+            self._sleep(0.18)
             raise ZaloError("Không mở được cửa sổ 'Thêm bạn' trên Zalo. Hãy dùng nút 'Hiệu chỉnh UI Zalo'.")
 
     def _modal_region(self) -> Tuple[int, int, int, int]:
@@ -1945,7 +2033,10 @@ class ZaloDriver:
             )
         )
         l, t, r, b = self._window_rect()
-        fallback_input_pt = ((l + r) // 2, (t + b) // 2 - int(110 * self._dpi))
+        fallback_input_pt = (
+            (l + r) // 2,
+            max(t + int(95 * self._dpi), (t + b) // 2 - min(int(110 * self._dpi), max(40, (b - t) // 4))),
+        )
         self._fill_input_text(phone_edit, phone, fallback_pt=fallback_input_pt)
         self._sleep(0.14)
 
@@ -2101,7 +2192,10 @@ class ZaloDriver:
             )
         )
         l, t, r, b = self._window_rect()
-        fallback_input_pt = ((l + r) // 2, (t + b) // 2 - int(110 * self._dpi))
+        fallback_input_pt = (
+            (l + r) // 2,
+            max(t + int(95 * self._dpi), (t + b) // 2 - min(int(110 * self._dpi), max(40, (b - t) // 4))),
+        )
         self._fill_input_text(phone_edit, phone, fallback_pt=fallback_input_pt, fast=True)
 
         # Overlap typing with previous NOT_FOUND toast fade-out so Phone #2 never trips on Phone #1's stale toast!
@@ -2284,8 +2378,35 @@ class ZaloDriver:
             return False
         return 2 <= len(clean) <= 50 and any(ch.isalpha() for ch in clean)
 
+    @staticmethod
+    def _is_avatar_monogram(text: str) -> bool:
+        """Detect Zalo's 2-char default circular avatar initials (e.g. 'L0', 'V0', 'A0', 'N0', 'DV', 'TC', 'NA', 'TH')."""
+        clean = _strip_pua(text)
+        if not clean or len(clean) > 2 or " " in clean:
+            return False
+        if any(ch.isdigit() for ch in clean):
+            return True
+        return bool(re.fullmatch(r"[A-ZĐÀ-Ỹ][A-Z0-9ĐÀ-Ỹ]", clean))
+
+    def _is_avatar_circle_snap(self, snap: UIElementSnapshot) -> bool:
+        clean = _strip_pua(snap.name)
+        if not clean or len(clean) > 2:
+            return False
+        if self._is_avatar_monogram(clean):
+            return True
+        return bool(
+            snap.width >= int(40 * self._dpi)
+            and snap.height >= int(40 * self._dpi)
+            and snap.width <= int(88 * self._dpi)
+            and snap.height <= int(88 * self._dpi)
+            and abs(snap.width - snap.height) <= int(10 * self._dpi)
+        )
+
     def _find_profile_name_snapshot(self, modal_snaps: List[UIElementSnapshot]) -> Optional[UIElementSnapshot]:
-        """Locate the narrowest UIElementSnapshot displaying the user's real name inside Profile Modal (zl-modal)."""
+        """Locate the narrowest UIElementSnapshot displaying the user's real name inside Profile Modal (zl-modal).
+
+        Never picks a 2-char default avatar monogram ('L0', 'V0', 'A0', 'DV', 'TH') over the real display name!
+        """
         if not modal_snaps:
             return None
         title_hdr = self._find_in_snaps(modal_snaps, ("thông tin tài khoản",))
@@ -2303,22 +2424,40 @@ class ZaloDriver:
             if y_min < cy < y_max:
                 band_cands.append(s)
 
-        if band_cands:
-            # Prefer TextControl and narrowest tight bounding box (the exact <div class="truncate"> holding the name)
-            band_cands.sort(key=lambda s: (0 if s.control_type == "TextControl" else 1, s.width, s.height))
-            return band_cands[0]
+        non_mono_band = [s for s in band_cands if not self._is_avatar_circle_snap(s)]
+        if non_mono_band:
+            non_mono_band.sort(
+                key=lambda s: (
+                    0 if s.control_type == "TextControl" else 1,
+                    0 if (0 < s.height <= int(48 * self._dpi)) else 1,
+                    s.width,
+                    s.height,
+                )
+            )
+            return non_mono_band[0]
 
-        # Fallback: any valid profile display name inside modal_snaps
-        for s in modal_snaps:
-            if s.name and self._is_valid_profile_display_name(s.name):
-                return s
-        return None
+        # Check full modal_snaps for a real non-monogram name before ever falling back to a 2-char avatar circle!
+        fallback_cands = [s for s in modal_snaps if s.name and self._is_valid_profile_display_name(s.name)]
+        non_mono_fb = [s for s in fallback_cands if not self._is_avatar_circle_snap(s)]
+        if non_mono_fb:
+            non_mono_fb.sort(
+                key=lambda s: (
+                    0 if s.control_type == "TextControl" else 1,
+                    s.width,
+                    s.height,
+                )
+            )
+            return non_mono_fb[0]
+
+        # Never return a synthetic avatar monogram ('L0', 'A0', 'N0', 'V0', 'DV') as customer's display name!
+        safe_remaining = [s for s in (band_cands or fallback_cands) if not self._is_avatar_monogram(s.name)]
+        return safe_remaining[0] if safe_remaining else None
 
     def _extract_profile_display_name(self, texts: List[str]) -> str:
-        """Extract the real Zalo user display name from Profile modal texts (ignoring 'Zalo' and UI chrome)."""
+        """Extract the real Zalo user display name from Profile modal texts (ignoring 'Zalo', monograms, and UI chrome)."""
         for tx in texts:
             clean = _strip_pua(tx)
-            if clean and self._is_valid_profile_display_name(clean):
+            if clean and self._is_valid_profile_display_name(clean) and not self._is_avatar_monogram(clean):
                 return clean
         return ""
 
@@ -2915,6 +3054,10 @@ class ZaloDriver:
 
         if self._win_ctrl is not None:
             # Live Zalo PC: STRICTLY require 'Thông tin tài khoản' Profile Card + EXACT 'Nhắn tin' button inside zl-modal
+            # Allow 1 short retry if Chromium background UIA was mid-repaint right after lookup_phone!
+            if not self._is_profile_card_snaps(modal_snaps):
+                self._sleep(0.25)
+                modal_snaps = self._scan_modal(max_nodes=900, max_depth=24)
             if not self._is_profile_card_snaps(modal_snaps):
                 self._clear_modals()
                 return SendMessageResult(
@@ -2970,12 +3113,32 @@ class ZaloDriver:
             self._log(f"  -> 🛑 CHẶN AN TOÀN: {safety_err}")
             return SendMessageResult(success=False, blocked=False, reason=f"An toàn: {safety_err}")
 
-        # Stale-conversation check: if chat stayed stuck on a different previous conversation, abort safely!
-        if prev_title and cur_title and expected_name:
+        # Stale-conversation check: when Zalo is in background (throttled repaint), give #header up to 1.6s to switch!
+        if prev_title and cur_title and expected_name and not self._is_avatar_monogram(expected_name):
             prev_n = _norm_vi(prev_title)
-            cur_n = _norm_vi(cur_title)
             exp_n = _norm_vi(expected_name)
-            if cur_n == prev_n and exp_n and (exp_n not in cur_n and cur_n not in exp_n):
+            exp_plain = _strip_accents(expected_name)
+
+            def _is_still_stale(title_val: str) -> bool:
+                cur_n = _norm_vi(title_val)
+                cur_plain = _strip_accents(title_val)
+                return bool(
+                    cur_n == prev_n
+                    and exp_n
+                    and (exp_n not in cur_n and cur_n not in exp_n)
+                    and (not exp_plain or (exp_plain not in cur_plain and cur_plain not in exp_plain))
+                )
+
+            if _is_still_stale(cur_title) and self._win_ctrl is not None:
+                deadline_hdr = time.monotonic() + 1.6
+                while time.monotonic() < deadline_hdr and _is_still_stale(cur_title):
+                    self._sleep(0.16)
+                    is_safe, safety_err, cur_title = self._inspect_active_chat_safety()
+                    if not is_safe:
+                        self._log(f"  -> 🛑 CHẶN AN TOÀN: {safety_err}")
+                        return SendMessageResult(success=False, blocked=False, reason=f"An toàn: {safety_err}")
+
+            if _is_still_stale(cur_title):
                 msg_abort = f"Khung chat chưa chuyển sang '{expected_name}' (vẫn đang ở '{cur_title}') — hủy gửi an toàn!"
                 self._log(f"  -> 🛑 CHẶN AN TOÀN: {msg_abort}")
                 return SendMessageResult(success=False, blocked=False, reason=f"An toàn: {msg_abort}")
@@ -3067,7 +3230,7 @@ class ZaloDriver:
     def _focus_chat_composer(self) -> None:
         """Focus Zalo's exact chat text composer (#chat-input-content-id / #richInput) across BOTH full and small compact windows."""
         l, t, r, b = self._window_rect()
-        min_composer_x = l + int(55 * self._dpi)
+        min_composer_x = l + int(32 * self._dpi)
 
         # Tier 1: Exact native UIA AutomationId of Zalo's editable composer input
         # NOTE: NEVER call UIA inp.control.SetFocus() in background_mode (SetFocus forces Windows to jump Virtual Desktops!)
@@ -3272,7 +3435,7 @@ class ZaloDriver:
         return lbl_btn, None
 
     def _header_label_state(self, header_region: Tuple[int, int, int, int], target_norm: str, target_plain: str) -> str:
-        """Inspect chat header label badge: 'target', 'other', 'empty', or 'unknown'."""
+        """Inspect chat header label badge: 'target', 'other', 'empty', or 'unknown' (supports small-window ellipsis truncation!)."""
         snaps = self._scan_chat_header_direct(header_region) if self._win_ctrl is not None else self._scan_ui(max_nodes=650, region=header_region)
         has_outline = any(s.name in ("\uecb2", "\ueda3") for s in snaps)
         has_solid = any(s.name in ("\ued60", "\ueda2") for s in snaps)
@@ -3280,8 +3443,17 @@ class ZaloDriver:
             clean = _strip_pua(s.name)
             if not clean:
                 continue
-            if _norm_vi(clean) == target_norm or _strip_accents(clean) == target_plain:
+            cn = _norm_vi(clean)
+            cp = _strip_accents(clean)
+            if cn == target_norm or cp == target_plain:
                 return "target"
+            # Small/compact Zalo windows truncate long label names in #header with '...' (e.g. 'SPAM Khu Đông...')
+            trimmed = clean.rstrip(".… ").strip()
+            if len(trimmed) >= 4 and (clean.endswith("...") or clean.endswith("…") or has_solid):
+                tn = _norm_vi(trimmed)
+                tp = _strip_accents(trimmed)
+                if (len(tn) >= 4 and target_norm.startswith(tn)) or (len(tp) >= 4 and target_plain.startswith(tp)):
+                    return "target"
         if has_solid:
             return "other"
         if has_outline:
@@ -3297,7 +3469,8 @@ class ZaloDriver:
         self._check_abort()
         l, t, r, b = self._window_rect()
         chat_left = self._chat_pane_left(l, r)
-        header_region = (chat_left, t + int(16 * self._dpi), r - int(60 * self._dpi), t + int(145 * self._dpi))
+        hdr_right = max(chat_left + int(90 * self._dpi), r - int(60 * self._dpi))
+        header_region = (chat_left, t + int(16 * self._dpi), min(r, hdr_right), t + int(145 * self._dpi))
         target_norm = _norm_vi(target)
         target_plain = _strip_accents(target)
 
@@ -3316,8 +3489,9 @@ class ZaloDriver:
             if safe_title:
                 active_title = safe_title
 
+        had_solid_before = any(s.name in ("\ued60", "\ueda2") for s in pre_snaps)
         # If solid-tag + target label are already shown in header, avoid toggling off!
-        if any(s.name in ("\ued60", "\ueda2") for s in pre_snaps) and any(
+        if had_solid_before and any(
             _norm_vi(_strip_pua(s.name)) == target_norm or _strip_accents(_strip_pua(s.name)) == target_plain
             for s in pre_snaps
         ):
@@ -3414,14 +3588,61 @@ class ZaloDriver:
                 return True, f"Đã có sẵn trong '{target}'"
 
             self._click_popover_item(chosen)
-            # Wait responsively for popover to close after selection
-            if not self._wait_until(lambda: not self._is_label_popover_open(), 0.50, 0.14):
-                self._press_zalo_key(VK_ESCAPE)
-                self._sleep(0.10)
+            # Wait responsively for popover to close after selection; on live multi-select popovers that stay open,
+            # verify the row got checked (fallback to UIA DoDefaultAction if background click missed) BEFORE closing!
+            popover_closed = self._wait_until(lambda: not self._is_label_popover_open(), 0.50, 0.14)
+            confirmed_checked_in_popover = False
+            if not popover_closed:
+                if self._win_ctrl is not None:
+                    re_snaps = self._scan_popovers(max_nodes=1800, max_depth=24)
+                    re_chosen = next(
+                        (
+                            s for s in re_snaps
+                            if _norm_vi(_strip_pua(s.name)) == target_norm or _strip_accents(_strip_pua(s.name)) == target_plain
+                        ),
+                        None,
+                    )
+                    if re_chosen is not None and (self._is_checked_item(re_chosen) or self._has_row_checkmark(re_chosen, re_snaps)):
+                        confirmed_checked_in_popover = True
+                    elif self._use_bg_win32() and chosen.control is not None:
+                        if self._invoke_uia_control(chosen.control, allow_legacy_default=True):
+                            self._sleep(0.20)
+                            if not self._is_label_popover_open():
+                                popover_closed = True
+                            else:
+                                re_snaps2 = self._scan_popovers(max_nodes=1800, max_depth=24)
+                                re_chosen2 = next(
+                                    (
+                                        s for s in re_snaps2
+                                        if _norm_vi(_strip_pua(s.name)) == target_norm
+                                        or _strip_accents(_strip_pua(s.name)) == target_plain
+                                    ),
+                                    None,
+                                )
+                                if re_chosen2 is not None and (
+                                    self._is_checked_item(re_chosen2) or self._has_row_checkmark(re_chosen2, re_snaps2)
+                                ):
+                                    confirmed_checked_in_popover = True
+                if not popover_closed:
+                    self._press_zalo_key(VK_ESCAPE)
+                    self._sleep(0.14)
 
-            # Verify assignment in chat header
+            if confirmed_checked_in_popover:
+                return True, f"Đã thêm vào '{target}'"
+
+            # Verify assignment in chat header (poll briefly on live Zalo so background Chromium finishes painting the badge!)
             state = self._header_label_state(header_region, target_norm, target_plain)
+            if self._win_ctrl is not None and state not in ("target", "unknown"):
+                deadline_lbl = time.monotonic() + 0.85
+                while time.monotonic() < deadline_lbl and state not in ("target", "unknown"):
+                    self._sleep(0.15)
+                    state = self._header_label_state(header_region, target_norm, target_plain)
+
             if state in ("target", "unknown"):
+                return True, f"Đã thêm vào '{target}'"
+            # In narrow/compact windows, Zalo shows ONLY the solid colored tag icon (\ued60/\ueda2) without full text:
+            # transitioning empty -> solid immediately after clicking our target label confirms assignment!
+            if state == "other" and not had_solid_before and self._win_ctrl is not None:
                 return True, f"Đã thêm vào '{target}'"
             last_err = f"Đã chọn '{target}' nhưng chưa xác nhận được thẻ hiển thị trên Zalo (thử lại lần {attempt + 1})"
 
@@ -4091,7 +4312,8 @@ class ZaloDriver:
 
         # Tier 3: Relative to chat header tag/stranger anchor or default offset
         chat_left = self._chat_pane_left(l, r)
-        header_reg = (chat_left, t, r - int(80 * self._dpi), t + int(130 * self._dpi))
+        hdr_right = min(r, max(chat_left + int(90 * self._dpi), r - int(80 * self._dpi)))
+        header_reg = (chat_left, t, hdr_right, t + int(130 * self._dpi))
         anchor = self._find_best_control(
             ("phân loại", "người lạ") + self.HEADER_TAG_GLYPHS,
             region=header_reg,
@@ -4265,43 +4487,45 @@ class ZaloDriver:
                 self._log(f"  -> Đã mở 'Đặt tên gợi nhớ' (từ Hồ sơ Zalo) -> lưu: {target_alias}")
 
         # Strategy 2: Always-visible [✏️] edit pencil inside right-hand 'Thông tin hội thoại' panel (zero hover needed!)
-        if not alias_opened and self._win_ctrl is not None:
+        if not alias_opened and self._win_ctrl is not None and not self._is_compact_layout():
             if self._is_profile_modal_open():
                 self._clear_modals()
                 self._sleep(0.25)
-            rp_reg = (
-                max(l + int(320 * self._dpi), r - int(410 * self._dpi)),
-                t + int(60 * self._dpi),
-                r,
-                t + int(360 * self._dpi),
-            )
-            rp_snaps = self._scan_popovers(max_nodes=1200, max_depth=24, region=rp_reg)
-            rp_edit = self._find_edit_alias_in_snaps(rp_snaps)
-            if rp_edit is not None:
-                self._click_snapshot(rp_edit)
-                self._sleep(0.55)
-                alias_opened = self._is_alias_popup_open()
-                if not alias_opened and self._use_bg_win32():
-                    bg_click_at(self._hwnd, *rp_edit.center, button="left", activate=True)
-                    self._sleep(0.55)
-                    alias_opened = self._is_alias_popup_open()
-            if not alias_opened and active_title:
-                # Geometric fallback: [✏️] sits right next to contact display name in 'Thông tin hội thoại'
-                title_norm = _norm_vi(active_title)
-                rp_name = next(
-                    (
-                        s for s in rp_snaps
-                        if s.rect[1] >= t + int(110 * self._dpi)
-                        and _norm_vi(_strip_pua(s.name)) == title_norm
-                    ),
-                    None,
+            rp_left = max(l + int(240 * self._dpi), r - int(410 * self._dpi))
+            if rp_left < r - int(80 * self._dpi):
+                rp_reg = (
+                    rp_left,
+                    t + int(60 * self._dpi),
+                    r,
+                    t + int(360 * self._dpi),
                 )
-                if rp_name is not None:
-                    self._click_point(rp_name.rect[2] + int(22 * self._dpi), rp_name.center[1])
+                rp_snaps = self._scan_popovers(max_nodes=1200, max_depth=24, region=rp_reg)
+                rp_edit = self._find_edit_alias_in_snaps(rp_snaps)
+                if rp_edit is not None:
+                    self._click_snapshot(rp_edit)
                     self._sleep(0.55)
                     alias_opened = self._is_alias_popup_open()
-            if alias_opened:
-                self._log(f"  -> Đã mở 'Đặt tên gợi nhớ' (từ Thông tin hội thoại) -> lưu: {target_alias}")
+                    if not alias_opened and self._use_bg_win32():
+                        bg_click_at(self._hwnd, *rp_edit.center, button="left", activate=True)
+                        self._sleep(0.55)
+                        alias_opened = self._is_alias_popup_open()
+                if not alias_opened and active_title:
+                    # Geometric fallback: [✏️] sits right next to contact display name in 'Thông tin hội thoại'
+                    title_norm = _norm_vi(active_title)
+                    rp_name = next(
+                        (
+                            s for s in rp_snaps
+                            if s.rect[1] >= t + int(110 * self._dpi)
+                            and _norm_vi(_strip_pua(s.name)) == title_norm
+                        ),
+                        None,
+                    )
+                    if rp_name is not None:
+                        self._click_point(rp_name.rect[2] + int(22 * self._dpi), rp_name.center[1])
+                        self._sleep(0.55)
+                        alias_opened = self._is_alias_popup_open()
+                if alias_opened:
+                    self._log(f"  -> Đã mở 'Đặt tên gợi nhớ' (từ Thông tin hội thoại) -> lưu: {target_alias}")
 
         # Strategy 3: Hover over chat header title (.main-title-container:hover > .edit-icon = \uebc4)
         if not alias_opened:
@@ -4310,7 +4534,8 @@ class ZaloDriver:
                 self._sleep(0.25)
             ava_or_hdr = self._find_header_avatar_snapshot()
             chat_left = self._chat_pane_left(l, r)
-            header_reg = (chat_left, t, r - int(80 * self._dpi), t + int(115 * self._dpi))
+            hdr_right = min(r, max(chat_left + int(90 * self._dpi), r - int(80 * self._dpi)))
+            header_reg = (chat_left, t, hdr_right, t + int(115 * self._dpi))
             if ava_or_hdr is not None:
                 if ava_or_hdr.automation_id == "ava_chat_box_view":
                     hover_x = ava_or_hdr.rect[2] + int(65 * self._dpi)

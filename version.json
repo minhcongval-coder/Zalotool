@@ -1,7 +1,7 @@
 {
-  "version": "1.2.2",
-  "released_at": "2026-12-27",
+  "version": "1.3.0",
+  "released_at": "2026-12-31",
   "github_repo": "minhcongval-coder/zalotool",
   "branch": "main",
-  "changelog": "v1.2.2: Nâng cấp đọc Excel nhiều sheet & file .xls đời cũ trực tiếp (không cần xlrd/Excel), tự sửa font tiếng Việt, lọc số máy bàn cũ 08/04/03 & số nước ngoài, tách Người liên lạc từ công ty, tự cứu dòng lệch cột; hỗ trợ Zalo khung nhỏ 1 cột, khóa đúng tiến trình Zalo.exe không giật focus/chuột và tự kết nối lại + ngắt an toàn sau 3 lỗi liên tiếp."
+  "changelog": "v1.3.0:\n- Bắt buộc đăng nhập tài khoản xác thực trực tuyến khi cài mới hoặc cập nhật Tool trên máy bạn bè.\n- Bổ sung cửa sổ Quản lý Tài khoản & Theo dõi máy đã cài (CHỈ hiện trên Bản Chính Chủ Tool): xem danh sách máy, đặt ghi chú, khóa/mở khóa máy từ xa và đổi mật khẩu đồng bộ tức thì lên GitHub (máy bạn bè phải nhập mật khẩu mới mới mở được Tool).\n- Nâng cấp nhập NHIỀU file Excel (.xlsx/.xlsm/.xls)/CSV/TXT cùng lúc (quét chọn nhiều file + kéo thả + chọn Gộp thêm giữ tiến độ cũ), tự sửa font tiếng Việt & nhận dạng chuẩn Tên + SĐT Việt Nam.\n- Cách ly chuột/bàn phím/clipboard ở chế độ nền và sửa triệt để lỗi nhận nhầm chữ cái đại diện avatar (L0/V0)."
 }

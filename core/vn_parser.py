@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import csv
+import html
+from html.parser import HTMLParser
 import io
 import re
 import struct
 import subprocess
 import tempfile
 import unicodedata
+import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import openpyxl
+
+SUPPORTED_DATA_EXTENSIONS = (".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".txt")
 
 # Official Vietnamese 10-digit mobile prefixes (post-2018 11->10 digit migration)
 VN_CARRIER_PREFIXES = {
@@ -85,18 +90,26 @@ SALUTATION_MAP = {
 
 PHONE_HEADER_KEYWORDS = (
     "sdt", "sđt", "so dien thoai", "số điện thoại", "dien thoai", "điện thoại",
-    "phone", "mobile", "di dong", "di động", "tel", "hotline", "so dt", "số đt", "contact", "zalo",
+    "phone", "mobile", "di dong", "di động", "dtdd", "đtdd", "tel", "hotline",
+    "so dt", "số đt", "so zalo", "số zalo", "contact", "zalo", "lien he", "liên hệ",
+)
+_PHONE_HEADER_EXCLUDE_KEYWORDS = (
+    "dia chi", "address", "nguoi", "person", "email", "mail",
+    "cmnd", "cccd", "passport", "ho chieu", "hop dong", "ngan hang", "stk", "so tai khoan",
 )
 ZALO_NAME_HEADER_KEYWORDS = (
     "ten zalo", "tên zalo", "zalo name", "nick zalo", "tai khoan zalo", "tài khoản zalo",
 )
 CONTACT_NAME_HEADER_KEYWORDS = (
-    "nguoi lien lac", "người liên lạc", "nguoi dai dien", "người đại diện",
-    "contact person", "dai dien", "đại diện",
+    "nguoi lien lac", "người liên lạc", "nguoi lien he", "người liên hệ",
+    "nguoi dai dien", "người đại diện", "contact person", "dai dien", "đại diện",
 )
 NAME_HEADER_KEYWORDS = (
     "ho ten", "họ tên", "ho va ten", "họ và tên", "ten khach", "tên khách",
-    "khach hang", "khách hàng", "ten", "tên", "name", "fullname", "full name",
+    "ten kh", "tên kh", "khach hang", "khách hàng",
+    "chu ho", "chủ hộ", "chu nha", "chủ nhà", "chu can", "chủ căn",
+    "chu so huu", "chủ sở hữu", "nguoi mua", "người mua", "ben mua", "bên mua",
+    "ten", "tên", "name", "fullname", "full name",
     "customer", "nguoi nhan", "người nhận",
 )
 NOTE_HEADER_KEYWORDS = (
@@ -351,6 +364,8 @@ def fix_vietnamese_encoding(text: str) -> str:
     if not text:
         return ""
     s = str(text)
+    if "&" in s and ";" in s:
+        s = html.unescape(s)
 
     # 1) Repair UTF-8 bytes accidentally decoded as Windows-1252 / Latin-1 (e.g. 'Nguyá»…n VÄƒn An')
     if _UTF8_MOJIBAKE_RE.search(s):
@@ -614,9 +629,27 @@ def normalize_vn_phone(raw_value: object, convert_legacy_11: bool = True) -> Par
     if not raw:
         return ParsedPhone(raw=raw, normalized="", is_valid=False, note="Trống SĐT")
 
+    # Strip leading Excel text-quote apostrophe and inline phone labels (e.g. 'ĐT: 0912.345.678', 'Zalo: 0903123456')
+    raw_clean = raw.lstrip("'’` ").strip()
+    raw_clean = re.sub(
+        r"^(?:sđt|sdt|đtdd|dtdd|đt|dt|tel|phone|mobile|cell|hp|zalo|lh|liên\s*hệ|hotline)\s*[:.\-]?\s*",
+        "",
+        raw_clean,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    # Handle scientific notation strings from CSV/Excel exports (e.g. '9.12345678E+08')
+    if re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?[eE][+-]?\d+", raw_clean):
+        try:
+            sci_val = float(raw_clean.replace(",", "."))
+            if 1e7 <= sci_val < 1e14:
+                raw_clean = f"{sci_val:.0f}"
+        except Exception:
+            pass
+
     # Reject explicit 2-digit old landline / foreign area-code format (e.g. '08 3820 7612', '(08) 3865 5784', '03 988 771 49')
-    if _OLD_2DIGIT_AREA_RE.match(raw):
-        digits_only = re.sub(r"\D", "", raw)
+    if _OLD_2DIGIT_AREA_RE.match(raw_clean):
+        digits_only = re.sub(r"\D", "", raw_clean)
         return ParsedPhone(
             raw=raw,
             normalized=digits_only,
@@ -626,7 +659,7 @@ def normalize_vn_phone(raw_value: object, convert_legacy_11: bool = True) -> Par
         )
 
     # Strip trailing parenthetical text notes containing letters (e.g. '0903 602 480 (anh Tài)')
-    raw_stripped = re.sub(r"\([^)]*[A-Za-zÀ-ỹ][^)]*\)", " ", raw).strip()
+    raw_stripped = re.sub(r"\([^)]*[A-Za-zÀ-ỹ][^)]*\)", " ", raw_clean).strip()
     digits = re.sub(r"\D", "", raw_stripped)
     if not digits:
         return ParsedPhone(raw=raw, normalized="", is_valid=False, note="Không chứa chữ số")
@@ -895,11 +928,14 @@ def _match_header_index(
 
 
 def _detect_columns_by_content(rows: List[List[object]]) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
-    """Infer phone_col, name_col, unit_col, note_col from sample rows when headers are missing."""
+    """Infer phone_col, name_col, unit_col, note_col from sample rows when headers are missing.
+
+    Smartly distinguishes genuine Vietnamese customer names from street addresses, emails, and status codes!
+    """
     if not rows:
         return None, None, None, None
     max_cols = max(len(r) for r in rows)
-    sample = rows[:30]
+    sample = rows[:40]
     phone_scores = [0] * max_cols
     name_scores = [0] * max_cols
     unit_scores = [0] * max_cols
@@ -912,15 +948,37 @@ def _detect_columns_by_content(rows: List[List[object]]) -> Tuple[Optional[int],
                 continue
             p = normalize_vn_phone(val)
             if p.is_valid:
-                phone_scores[col_idx] += 1
-            elif _looks_like_unit_code(val):
-                unit_scores[col_idx] += 1
+                phone_scores[col_idx] += 3 if len(p.normalized) == 10 else 1
+                continue
+            if len(val) <= 48 and not _ADDRESS_LIKE_RE.search(val):
+                multi_p = [mp for mp in extract_vn_phones(val) if mp.is_valid and len(mp.normalized) == 10]
+                if multi_p:
+                    phone_scores[col_idx] += 2
+                    continue
+            if _looks_like_unit_code(val):
+                unit_scores[col_idx] += 2
                 text_scores[col_idx] += 1
-            elif re.search(r"[a-zA-ZÀ-ỹ]", val) and not val.isdigit():
-                name_scores[col_idx] += 1
+                continue
+            if re.search(r"[a-zA-ZÀ-ỹ]", val) and not val.isdigit():
                 text_scores[col_idx] += 1
+                low = val.lower()
+                if "@" in val or "http://" in low or "https://" in low or "www." in low:
+                    name_scores[col_idx] -= 4
+                elif _ADDRESS_LIKE_RE.search(val):
+                    name_scores[col_idx] -= 3
+                elif low in SALUTATION_MAP or low in ("ok", "cd", "ho", "yes", "no", "có", "không", "nam", "nữ"):
+                    name_scores[col_idx] -= 1
+                else:
+                    words = [w for w in re.split(r"\s+", val) if w]
+                    has_digits = bool(re.search(r"\d", val))
+                    if not has_digits and 2 <= len(words) <= 6 and len(val) <= 42:
+                        name_scores[col_idx] += 3
+                    elif not has_digits and len(words) == 1 and 2 <= len(val) <= 18:
+                        name_scores[col_idx] += 1
+                    else:
+                        name_scores[col_idx] += 1
 
-    phone_col = max(range(max_cols), key=lambda i: phone_scores[i]) if any(phone_scores) else None
+    phone_col = max(range(max_cols), key=lambda i: phone_scores[i]) if any(s > 0 for s in phone_scores) else None
     name_candidates = [i for i in range(max_cols) if i != phone_col and name_scores[i] > 0]
     if not name_candidates:
         name_candidates = [i for i in range(max_cols) if i != phone_col and text_scores[i] > 0]
@@ -956,16 +1014,19 @@ def _find_all_phone_header_indices(headers: List[str], exclude: Tuple[Optional[i
     norm_headers = [_strip_accents_lower(_clean_text(h)) for h in headers]
     sub_list = [_strip_accents_lower(k) for k in PHONE_HEADER_KEYWORDS]
     zalo_name_list = [_strip_accents_lower(k) for k in ZALO_NAME_HEADER_KEYWORDS]
+    exclude_phone_list = [_strip_accents_lower(k) for k in _PHONE_HEADER_EXCLUDE_KEYWORDS]
     ranked: List[Tuple[int, int]] = []
     for idx, h in enumerate(norm_headers):
         if idx in excluded or not h:
             continue
-        # Never confuse 'Tên Zalo' / 'Nick Zalo' with a phone column!
+        # Never confuse 'Tên Zalo', 'Địa chỉ liên hệ', 'Người liên hệ', 'Email', 'CCCD/CMND' with a phone column!
         if any(zk in h for zk in zalo_name_list):
+            continue
+        if any(ek in h for ek in exclude_phone_list):
             continue
         if any(kw in h for kw in sub_list):
             prio = 0
-            if any(k in h for k in ("di dong", "mobile", "sdt", "so dien thoai", "zalo")):
+            if any(k in h for k in ("di dong", "mobile", "sdt", "so dien thoai", "dtdd", "zalo")):
                 prio = 2
             elif "fax" in h or "ban" in h or "co dinh" in h:
                 prio = -1
@@ -995,6 +1056,28 @@ def _is_skip_sheet_name(sheet_name: str) -> bool:
     return any(kw in norm for kw in _SKIP_SHEET_NAME_KEYWORDS)
 
 
+_BANNER_TITLE_KEYWORDS = (
+    "danh sach",
+    "bang tong hop",
+    "bang ke",
+    "thong ke",
+    "bao cao",
+    "du an ",
+)
+
+
+def _is_single_cell_banner_row(cand_row: List[str]) -> bool:
+    """Return True if a row looks like a merged single-cell sheet title banner above the real table headers."""
+    non_empty = [c for c in cand_row if c]
+    if len(non_empty) != 1 or len(cand_row) < 2:
+        return False
+    norm = _strip_accents_lower(non_empty[0])
+    if any(bk in norm for bk in _BANNER_TITLE_KEYWORDS):
+        return True
+    # Long multi-word title in a single cell across a multi-column sheet
+    return len(non_empty[0]) > 24 and len(norm.split()) >= 4
+
+
 def _sheet_has_named_structure(rows: List[List[object]]) -> bool:
     """Return True if a worksheet looks like a customer table (has headers or >=2 cols with names + phones)."""
     non_empty = [r for r in rows if any(_clean_text(c) for c in r)]
@@ -1004,6 +1087,8 @@ def _sheet_has_named_structure(rows: List[List[object]]) -> bool:
         cand = [_clean_text(c) for c in non_empty[idx]]
         if any(normalize_vn_phone(c).is_valid for c in cand):
             break
+        if _is_single_cell_banner_row(cand):
+            continue
         zn = _match_header_index(cand, ZALO_NAME_HEADER_KEYWORDS)
         ps = _find_all_phone_header_indices(cand, exclude=(zn,))
         p0 = ps[0] if ps else None
@@ -1051,13 +1136,16 @@ def parse_rows(
     contact_col: Optional[int] = None
     sal_col: Optional[int] = None
     note_col: Optional[int] = None
+    best_hdr_score: Optional[Tuple[int, int, int, int, int]] = None
 
-    # Scan up to first 5 rows so spreadsheets with a top title banner still locate the real header row cleanly
+    # Scan up to first 5 rows and pick the strongest multi-column header row (skipping merged title banners!)
     for idx in range(min(5, len(cleaned_rows))):
         cand_row = [_clean_text(c) for c in cleaned_rows[idx]]
         # If this row already contains a valid VN phone number, it's data (never a header)
         if any(normalize_vn_phone(c).is_valid for c in cand_row):
             break
+        if _is_single_cell_banner_row(cand_row):
+            continue
         zn_col = _match_header_index(cand_row, ZALO_NAME_HEADER_KEYWORDS)
         all_p_cols = _find_all_phone_header_indices(cand_row, exclude=(zn_col,))
         p_col = all_p_cols[0] if all_p_cols else None
@@ -1090,13 +1178,21 @@ def parse_rows(
         if p_col is not None or n_col is not None or u_col is not None or zn_col is not None:
             matched_cnt = sum(x is not None for x in (p_col, zn_col, u_col, n_col, ct_col, s_col, nt_col))
             if idx == 0 or p_col is not None or matched_cnt >= 2:
-                header_row_idx = idx
                 non_empty_hdr_idxs = [i for i, h in enumerate(cand_row) if h]
-                max_hdr_col = max(non_empty_hdr_idxs) if non_empty_hdr_idxs else (len(cand_row) - 1)
-                phone_col, extra_phone_cols, zalo_name_col, unit_col, name_col, contact_col, sal_col, note_col = (
-                    p_col, p_extras, zn_col, u_col, n_col, ct_col, s_col, nt_col
+                cand_score = (
+                    matched_cnt,
+                    1 if p_col is not None else 0,
+                    1 if n_col is not None else 0,
+                    len(non_empty_hdr_idxs),
+                    -idx,
                 )
-                break
+                if best_hdr_score is None or cand_score > best_hdr_score:
+                    best_hdr_score = cand_score
+                    header_row_idx = idx
+                    max_hdr_col = max(non_empty_hdr_idxs) if non_empty_hdr_idxs else (len(cand_row) - 1)
+                    phone_col, extra_phone_cols, zalo_name_col, unit_col, name_col, contact_col, sal_col, note_col = (
+                        p_col, p_extras, zn_col, u_col, n_col, ct_col, s_col, nt_col
+                    )
 
     has_header = header_row_idx is not None
     data_rows = cleaned_rows[header_row_idx + 1 :] if has_header else cleaned_rows
@@ -1826,8 +1922,115 @@ def _read_xls_biff8_sheets(path: Path) -> List[Tuple[str, List[List[object]]]]:
     return out_sheets
 
 
+class _HTMLTableExtractor(HTMLParser):
+    """Lightweight stdlib HTML <table> extractor for Vietnamese CRM/ERP web-exported '.xls' files."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: List[List[List[str]]] = []
+        self._in_table = 0
+        self._cur_table: List[List[str]] = []
+        self._in_row = False
+        self._cur_row: List[str] = []
+        self._in_cell = False
+        self._cell_buf: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        t = tag.lower()
+        if t == "table":
+            self._in_table += 1
+            if self._in_table == 1:
+                self._cur_table = []
+        elif self._in_table == 1 and t == "tr":
+            self._in_row = True
+            self._cur_row = []
+        elif self._in_row and t in ("td", "th"):
+            self._in_cell = True
+            self._cell_buf = []
+        elif self._in_cell and t == "br":
+            self._cell_buf.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("td", "th") and self._in_cell:
+            self._cur_row.append("".join(self._cell_buf).strip())
+            self._in_cell = False
+            self._cell_buf = []
+        elif t == "tr" and self._in_row:
+            if any(c.strip() for c in self._cur_row):
+                self._cur_table.append(self._cur_row)
+            self._in_row = False
+            self._cur_row = []
+        elif t == "table" and self._in_table > 0:
+            if self._in_table == 1 and self._cur_table:
+                self.tables.append(self._cur_table)
+                self._cur_table = []
+            self._in_table -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._in_cell:
+            self._cell_buf.append(data)
+
+
+def _decode_text_bytes(raw_bytes: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1258", "cp1252", "latin-1"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _parse_spreadsheetml_sheets(text: str) -> List[Tuple[str, List[List[object]]]]:
+    """Parse Excel 2003 XML SpreadsheetML (.xls XML exports) cleanly using stdlib ElementTree."""
+    try:
+        root = ET.fromstring(text.strip())
+    except Exception:
+        return []
+    sheets: List[Tuple[str, List[List[object]]]] = []
+    for ws in root.iter():
+        if not ws.tag.lower().endswith("worksheet"):
+            continue
+        sname = ""
+        for k, v in ws.attrib.items():
+            if k.lower().endswith("name"):
+                sname = v
+                break
+        rows: List[List[object]] = []
+        for row_el in ws.iter():
+            if not row_el.tag.lower().endswith("}row") and row_el.tag.lower() != "row":
+                continue
+            cur_row: List[object] = []
+            col_cursor = 0
+            for cell_el in row_el:
+                if not cell_el.tag.lower().endswith("cell"):
+                    continue
+                idx_attr = None
+                for k, v in cell_el.attrib.items():
+                    if k.lower().endswith("index"):
+                        try:
+                            idx_attr = int(v) - 1
+                        except ValueError:
+                            idx_attr = None
+                        break
+                if idx_attr is not None and idx_attr > col_cursor:
+                    cur_row.extend([""] * (idx_attr - col_cursor))
+                    col_cursor = idx_attr
+                cell_text = ""
+                for child in cell_el.iter():
+                    if child.tag.lower().endswith("data") and child.text:
+                        cell_text += child.text
+                cur_row.append(cell_text)
+                col_cursor += 1
+            if any(_clean_text(c) for c in cur_row):
+                rows.append(cur_row)
+        if rows:
+            sheets.append((sname or f"Sheet{len(sheets) + 1}", rows))
+    return sheets
+
+
 def _load_legacy_xls_sheets(path: Path) -> List[Tuple[str, List[List[object]]]]:
-    """Read ALL sheets of legacy .xls files via xlrd, built-in pure-Python BIFF8 reader, TSV, or Excel COM."""
+    """Read ALL sheets of legacy .xls files via xlrd, built-in BIFF8 reader, HTML/XML/TSV, or Excel COM."""
     # 1. Try xlrd if installed
     try:
         import xlrd  # type: ignore
@@ -1843,8 +2046,8 @@ def _load_legacy_xls_sheets(path: Path) -> List[Tuple[str, List[List[object]]]]:
         pass
 
     # 2. Check if .xls is OLE2 binary -> use fast built-in zero-dependency BIFF8 reader!
-    head = path.read_bytes()[:512]
-    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+    raw_bytes = path.read_bytes()
+    if raw_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
         try:
             sheets = _read_xls_biff8_sheets(path)
             if sheets:
@@ -1852,7 +2055,20 @@ def _load_legacy_xls_sheets(path: Path) -> List[Tuple[str, List[List[object]]]]:
         except Exception:
             pass
     else:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _decode_text_bytes(raw_bytes)
+        low_head = text[:1024].lower()
+        # 2a) Excel 2003 XML SpreadsheetML (.xls saved as XML)
+        if "<?xml" in low_head and ("workbook" in low_head or "spreadsheet" in low_head):
+            xml_sheets = _parse_spreadsheetml_sheets(text)
+            if xml_sheets:
+                return xml_sheets
+        # 2b) HTML <table> saved with .xls extension (very common in VN CRM/ERP/KiotViet exports!)
+        if "<table" in low_head or "<tr" in low_head or "<html" in low_head:
+            parser = _HTMLTableExtractor()
+            parser.feed(text)
+            if parser.tables:
+                return [(f"Table{i + 1}", tbl) for i, tbl in enumerate(parser.tables)]
+        # 2c) Tab-delimited text saved with .xls extension
         if "\t" in text:
             return [("Sheet1", [r for r in csv.reader(io.StringIO(text), delimiter="\t")])]
 
@@ -1926,16 +2142,7 @@ def load_customer_file(
         return parse_workbook_sheets(sheets, default_salutation=default_salutation, deduplicate=deduplicate)
 
     if ext in (".csv", ".tsv", ".txt"):
-        raw_bytes = path.read_bytes()
-        content = None
-        for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1258", "cp1252", "latin-1"):
-            try:
-                content = raw_bytes.decode(enc)
-                break
-            except UnicodeDecodeError:
-                continue
-        if content is None:
-            content = raw_bytes.decode("utf-8", errors="replace")
+        content = _decode_text_bytes(path.read_bytes())
 
         if ext == ".txt":
             return parse_pasted_text(content, default_salutation=default_salutation, deduplicate=deduplicate)
@@ -1951,4 +2158,170 @@ def load_customer_file(
         rows = [r for r in reader]
         return parse_rows(rows, default_salutation=default_salutation, deduplicate=deduplicate)
 
-    raise ValueError(f"Định dạng file chưa hỗ trợ: {ext} (Hãy dùng .xlsx, .csv hoặc .txt)")
+    raise ValueError(f"Định dạng file chưa hỗ trợ: {ext} (Hãy dùng .xlsx, .xls, .csv hoặc .txt)")
+
+
+@dataclass
+class MultiFileLoadResult:
+    records: List[CustomerRecord] = field(default_factory=list)
+    total_duplicates: int = 0
+    loaded_files: List[Tuple[str, int, int]] = field(default_factory=list)  # (filename, total_rows, valid_rows)
+    empty_files: List[str] = field(default_factory=list)
+    failed_files: List[Tuple[str, str]] = field(default_factory=list)  # (filename, error_message)
+    skipped_lock_files: List[str] = field(default_factory=list)
+    source_paths: List[str] = field(default_factory=list)
+
+    @property
+    def source_label(self) -> str:
+        names = [fname for fname, _, _ in self.loaded_files]
+        if not names:
+            return ""
+        if len(names) == 1:
+            return names[0]
+        if len(names) <= 2:
+            return f"{len(names)} file: {', '.join(names)}"
+        return f"{len(names)} file: {names[0]}, {names[1]} (+{len(names) - 2})"
+
+
+def expand_input_data_paths(raw_paths: Iterable[str | Path]) -> Tuple[List[Path], List[str]]:
+    """Expand mixed file & folder paths into deduplicated supported data files, auto-skipping Excel '~$' lock files."""
+    files: List[Path] = []
+    skipped_locks: List[str] = []
+    seen = set()
+
+    def _add_file(p: Path) -> None:
+        if p.name.startswith("~$"):
+            skipped_locks.append(p.name)
+            return
+        if p.suffix.lower() not in SUPPORTED_DATA_EXTENSIONS:
+            return
+        try:
+            key = str(p.resolve()).lower()
+        except OSError:
+            key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            files.append(p)
+
+    for raw in raw_paths:
+        if not raw:
+            continue
+        p = Path(raw)
+        try:
+            if p.is_dir():
+                for child in sorted(p.iterdir(), key=lambda x: x.name.lower()):
+                    if child.is_file():
+                        _add_file(child)
+            elif p.is_file():
+                _add_file(p)
+        except OSError:
+            continue
+    return files, skipped_locks
+
+
+def _enrich_duplicate_record(existing: CustomerRecord, incoming: CustomerRecord) -> None:
+    """When two files contain the same valid VN phone, fill any missing Name/Gender/Unit/ZaloName on existing record."""
+    if not existing.full_name and incoming.full_name:
+        existing.full_name = incoming.full_name
+        existing.first_name = incoming.first_name
+        existing.raw_name = incoming.raw_name or incoming.full_name
+    if not existing.gender and incoming.gender:
+        existing.gender = incoming.gender
+        if existing.salutation in ("", "Anh/Chị"):
+            existing.salutation = incoming.salutation
+    elif existing.salutation in ("", "Anh/Chị") and incoming.salutation not in ("", "Anh/Chị"):
+        existing.salutation = incoming.salutation
+    if not existing.zalo_name and incoming.zalo_name:
+        existing.zalo_name = incoming.zalo_name
+    if not existing.unit_code and incoming.unit_code:
+        existing.unit_code = incoming.unit_code
+    if not existing.note and incoming.note:
+        existing.note = incoming.note
+
+
+def merge_customer_lists(
+    existing: List[CustomerRecord],
+    incoming: List[CustomerRecord],
+    deduplicate: bool = True,
+) -> Tuple[List[CustomerRecord], int, int]:
+    """Merge incoming records onto existing list cleanly without disturbing existing row indices!
+
+    Returns (merged_records, added_count, cross_duplicates).
+    """
+    merged = list(existing)
+    by_phone: Dict[str, CustomerRecord] = {}
+    for rec in merged:
+        if rec.is_valid and rec.phone and rec.phone not in by_phone:
+            by_phone[rec.phone] = rec
+
+    added = 0
+    dups = 0
+    for rec in incoming:
+        if deduplicate and rec.is_valid and rec.phone in by_phone:
+            _enrich_duplicate_record(by_phone[rec.phone], rec)
+            dups += 1
+            continue
+        if rec.is_valid and rec.phone:
+            by_phone[rec.phone] = rec
+        merged.append(rec)
+        added += 1
+    return merged, added, dups
+
+
+def load_customer_files(
+    file_paths: Iterable[str | Path],
+    default_salutation: str = "Anh/Chị",
+    deduplicate: bool = True,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> MultiFileLoadResult:
+    """Load and merge ANY number of Excel/CSV/TXT files (drag-selected or dropped) in one fast pass.
+
+    - Auto-skips temporary Excel lock files ('~$*.xlsx').
+    - Tolerates individual corrupted/empty files while cleanly loading all remaining files.
+    - Deduplicates valid VN phones across all files and enriches missing Name/Gender/Mã căn automatically.
+    """
+    expanded, skipped_locks = expand_input_data_paths(file_paths)
+    res = MultiFileLoadResult(skipped_lock_files=skipped_locks)
+
+    # Also record explicitly passed unsupported paths? Only if raw list had non-existent files
+    if not expanded:
+        return res
+
+    total = len(expanded)
+    by_phone: Dict[str, CustomerRecord] = {}
+
+    for idx, fpath in enumerate(expanded, start=1):
+        if cancel_check and cancel_check():
+            break
+        if progress_cb:
+            progress_cb(idx, total, fpath.name)
+        try:
+            file_recs, file_dups = load_customer_file(
+                fpath,
+                default_salutation=default_salutation,
+                deduplicate=deduplicate,
+            )
+        except Exception as exc:
+            res.failed_files.append((fpath.name, str(exc)))
+            continue
+
+        if not file_recs:
+            res.empty_files.append(fpath.name)
+            continue
+
+        res.total_duplicates += file_dups
+        file_valid = sum(1 for r in file_recs if r.is_valid)
+        res.loaded_files.append((fpath.name, len(file_recs), file_valid))
+        res.source_paths.append(str(fpath))
+
+        for rec in file_recs:
+            if deduplicate and rec.is_valid and rec.phone in by_phone:
+                _enrich_duplicate_record(by_phone[rec.phone], rec)
+                res.total_duplicates += 1
+                continue
+            if rec.is_valid and rec.phone:
+                by_phone[rec.phone] = rec
+            res.records.append(rec)
+
+    return res

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import List, Optional, Tuple
 
-from PyQt6.QtCore import QThread, Qt, pyqtSignal
+from PyQt6.QtCore import QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -30,6 +32,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -42,6 +45,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from core.auth_manager import (
+    DEFAULT_GITHUB_REPO,
+    LocalAuthSession,
+    RemoteAuthConfig,
+    SessionCheckResult,
+    is_owner_master_edition,
+    load_tracked_devices,
+    send_device_checkin_async,
+    sync_tracked_devices,
+    validate_session_online,
+)
 from core.campaign_store import (
     MAX_IMAGES_PER_MESSAGE,
     CampaignSettings,
@@ -65,16 +79,23 @@ from core.exporter import (
     export_remaining_customers_xlsx,
     export_report_xlsx,
 )
-from core.updater import read_local_manifest
+from core.updater import read_local_manifest, resolve_effective_repo_and_branch
 from core.vn_parser import (
+    SUPPORTED_DATA_EXTENSIONS,
     CustomerRecord,
+    MultiFileLoadResult,
+    expand_input_data_paths,
     format_gender_display,
     load_customer_file,
+    load_customer_files,
+    merge_customer_lists,
     parse_pasted_text,
 )
 from core.win32_input import is_window_on_current_virtual_desktop
 from core.zalo_driver import ZaloDriver, uia_com_scope
+from ui.account_admin_dialog import AccountAdminDialog
 from ui.calibration_dialog import CalibrationDialog
+from ui.login_dialog import LoginDialog
 from ui.update_dialog import UpdateDialog
 
 APP_STYLESHEET = """
@@ -347,6 +368,35 @@ class ZaloScanThread(QThread):
             self.result_signal.emit(None, str(exc))
 
 
+class FileImportThread(QThread):
+    """Non-blocking background worker to load & normalize ANY number of Excel/CSV/TXT files cleanly."""
+
+    progress_signal = pyqtSignal(int, int, str)
+    finished_signal = pyqtSignal(object, str)
+
+    def __init__(self, paths: List[Path], default_salutation: str = "Anh/Chị"):
+        super().__init__()
+        self.paths = list(paths)
+        self.default_salutation = default_salutation
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            res = load_customer_files(
+                self.paths,
+                default_salutation=self.default_salutation,
+                deduplicate=True,
+                progress_cb=lambda idx, total, name: self.progress_signal.emit(idx, total, name),
+                cancel_check=lambda: self._cancelled,
+            )
+            self.finished_signal.emit(res, "")
+        except Exception as exc:
+            self.finished_signal.emit(None, str(exc))
+
+
 class PasteDataDialog(QDialog):
     """Quick dialog for pasting raw VN customer lists in any format."""
 
@@ -384,10 +434,70 @@ class PasteDataDialog(QDialog):
         lay.addLayout(btns)
 
 
+class _AuthSessionGuardThread(QThread):
+    """Background session validator checking for live Owner password changes or device lockouts."""
+
+    checked_signal = pyqtSignal(object)
+
+    def __init__(
+        self,
+        base_dir: Path,
+        repo: str,
+        session: LocalAuthSession,
+        app_version: str,
+        token: str = "",
+        etag: str = "",
+    ):
+        super().__init__()
+        self.base_dir = Path(base_dir)
+        self.repo = repo
+        self.session = session
+        self.app_version = app_version
+        self.token = token
+        self.etag = etag
+
+    def run(self) -> None:
+        res = validate_session_online(
+            base_dir=self.base_dir,
+            github_repo=self.repo,
+            session=self.session,
+            app_version=self.app_version,
+            token=self.token,
+            etag=self.etag,
+            send_resume_ping=False,
+        )
+        self.checked_signal.emit(res)
+
+
+class _OwnerSilentSyncThread(QThread):
+    """Owner-only silent cloud check-in harvester updating header badge count in background."""
+
+    synced_signal = pyqtSignal(int)
+
+    def __init__(self, base_dir: Path, repo: str, token: str):
+        super().__init__()
+        self.base_dir = Path(base_dir)
+        self.repo = repo
+        self.token = token
+
+    def run(self) -> None:
+        try:
+            res = sync_tracked_devices(base_dir=self.base_dir, github_repo=self.repo, token=self.token, timeout=12)
+            self.synced_signal.emit(len(res.devices))
+        except Exception:
+            pass
+
+
 class MainWindow(QMainWindow):
     """Main desktop application window for TOOL ZALO CÁ NHÂN."""
 
-    def __init__(self, base_dir: Path):
+    def __init__(
+        self,
+        base_dir: Path,
+        auth_session: Optional[LocalAuthSession] = None,
+        remote_auth_config: Optional[RemoteAuthConfig] = None,
+        remote_auth_etag: str = "",
+    ):
         super().__init__()
         self.base_dir = Path(base_dir)
         self.data_dir = self.base_dir / "data"
@@ -400,6 +510,19 @@ class MainWindow(QMainWindow):
         self.cached_labels: List[str] = self.store.load_cached_labels()
         self.app_version: str = read_local_manifest(self.base_dir).version
 
+        # Owner Master Edition vs Friend Client Edition
+        self._is_owner_master: bool = is_owner_master_edition(self.base_dir)
+        self.auth_session: Optional[LocalAuthSession] = auth_session
+        self._remote_auth_config: Optional[RemoteAuthConfig] = remote_auth_config
+        self._remote_auth_etag: str = str(remote_auth_etag or "")
+        self._auth_guard_thread: Optional[_AuthSessionGuardThread] = None
+        self._owner_sync_thread: Optional[_OwnerSilentSyncThread] = None
+        self._auth_guard_timer: Optional[QTimer] = None
+        self._owner_sync_timer: Optional[QTimer] = None
+        self._last_heartbeat_ts: float = time.monotonic()
+        self._auth_relogin_open: bool = False
+        self.btn_account_monitor: Optional[QPushButton] = None
+
         self.customers: List[CustomerRecord] = []
         self.campaign_state: Optional[CampaignState] = None
         self._dup_count: int = 0
@@ -407,11 +530,15 @@ class MainWindow(QMainWindow):
         self.worker: Optional[CampaignWorkerThread] = None
         self.scan_thread: Optional[ZaloScanThread] = None
         self.exist_scan_thread: Optional[ZaloExistenceScanThread] = None
+        self.import_thread: Optional[FileImportThread] = None
+        self._import_progress_dlg: Optional[QProgressDialog] = None
+        self._pending_import_append: bool = False
         self._is_paused = False
         self._ok_count = 0
         self._fail_count = 0
 
         self.setWindowTitle(f"TOOL ZALO CÁ NHÂN v{self.app_version} — Gửi Tin, Phân Loại & Kết Bạn Tự Động")
+        self.setAcceptDrops(True)
         self._fit_window_to_screen()
         self.setStyleSheet(APP_STYLESHEET)
 
@@ -424,6 +551,7 @@ class MainWindow(QMainWindow):
 
         # Automatically restore last loaded customer queue & exact resume position if interrupted
         self._restore_saved_session()
+        self._setup_auth_background_timers()
 
     def _fit_window_to_screen(self) -> None:
         screen = QApplication.primaryScreen()
@@ -504,8 +632,28 @@ class MainWindow(QMainWindow):
         self.btn_calibrate = QPushButton("🎯 Hiệu chỉnh UI")
         self.btn_calibrate.clicked.connect(self._on_open_calibration)
         self.btn_update = QPushButton(f"⬆ Cập nhật v{self.app_version}")
-        self.btn_update.setToolTip("Kiểm tra & cập nhật phiên bản mới từ GitHub (hoặc đẩy bản mới lên GitHub)")
+        self.btn_update.setToolTip(
+            "Kiểm tra & cập nhật phiên bản mới từ GitHub (hoặc đẩy bản mới lên GitHub)"
+            if self._is_owner_master
+            else "Kiểm tra & cập nhật phiên bản mới từ GitHub"
+        )
         self.btn_update.clicked.connect(self._on_open_update)
+
+        # OWNER-ONLY button: NEVER created or visible on friends' installations!
+        if self._is_owner_master:
+            saved_dev_cnt = len(load_tracked_devices(self.base_dir))
+            badge_suffix = f" ({saved_dev_cnt})" if saved_dev_cnt else ""
+            self.btn_account_monitor = QPushButton(f"🛡 Quản lý TK{badge_suffix}")
+            self.btn_account_monitor.setStyleSheet(
+                "QPushButton { background-color: #EEF2FF; color: #3730A3; border: 1.5px solid #A5B4FC; "
+                "border-radius: 6px; padding: 5px 10px; font-weight: 700; }"
+                "QPushButton:hover { background-color: #E0E7FF; border-color: #6366F1; }"
+            )
+            self.btn_account_monitor.setToolTip(
+                "Chỉ hiện trên Bản Chính: Theo dõi danh sách máy bạn bè đã cài Tool, khóa/mở máy và đổi mật khẩu đồng bộ tức thì."
+            )
+            self.btn_account_monitor.clicked.connect(self._on_open_account_monitor)
+
         self.btn_sample = QPushButton("📄 Nạp Data Mẫu")
         self.btn_sample.clicked.connect(self._on_load_sample)
 
@@ -514,6 +662,8 @@ class MainWindow(QMainWindow):
         h_lay.addWidget(self.btn_check_zalo)
         h_lay.addWidget(self.btn_calibrate)
         h_lay.addWidget(self.btn_update)
+        if self.btn_account_monitor is not None:
+            h_lay.addWidget(self.btn_account_monitor)
         h_lay.addWidget(self.btn_sample)
         root.addWidget(header)
 
@@ -545,8 +695,12 @@ class MainWindow(QMainWindow):
 
         btn_grid = QGridLayout()
         btn_grid.setSpacing(6)
-        self.btn_import = QPushButton("📂 Nhập Excel / CSV / TXT")
+        self.btn_import = QPushButton("📂 Nhập nhiều Excel / CSV")
         self.btn_import.setMinimumHeight(28)
+        self.btn_import.setToolTip(
+            "Chọn 1 hoặc kéo chuột quét chọn NHIỀU file Excel (.xlsx, .xls), CSV, TXT cùng lúc.\n"
+            "Mẹo: Bạn cũng có thể kéo thả trực tiếp nhiều file Excel từ máy tính vào cửa sổ tool!"
+        )
         self.btn_import.clicked.connect(self._on_import_file)
         self.btn_paste = QPushButton("📋 Dán nhanh Data")
         self.btn_paste.setMinimumHeight(28)
@@ -1540,6 +1694,10 @@ class MainWindow(QMainWindow):
             f"{src_prefix}Tổng: {len(self.customers)} khách | ✅ Hợp lệ VN: {valid_cnt} | "
             f"❌ Sai SĐT: {invalid_cnt} | Đã lọc trùng: {self._dup_count}{zalo_part}{unit_part}"
         )
+        if self.campaign_state and self.campaign_state.source_path:
+            self.lbl_data_stats.setToolTip(self.campaign_state.source_path)
+        else:
+            self.lbl_data_stats.setToolTip("")
 
     def _update_resume_banner(self) -> None:
         total = len(self.customers)
@@ -1735,6 +1893,7 @@ class MainWindow(QMainWindow):
         return bool(
             (self.worker and self.worker.isRunning())
             or (self.exist_scan_thread and self.exist_scan_thread.isRunning())
+            or (self.import_thread and self.import_thread.isRunning())
         )
 
     def _set_data_controls_enabled(self, enabled: bool) -> None:
@@ -1762,40 +1921,260 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def _default_import_directory(self) -> str:
+        saved_dir = (self.settings.last_import_dir or "").strip()
+        if saved_dir:
+            try:
+                if Path(saved_dir).is_dir():
+                    return saved_dir
+            except OSError:
+                pass
+        desktop = Path.home() / "Desktop"
+        try:
+            if desktop.is_dir():
+                return str(desktop)
+        except OSError:
+            pass
+        return str(self.data_dir)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            raw_paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            expanded, _ = expand_input_data_paths(raw_paths)
+            if expanded:
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:
+        if not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        raw_paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if not raw_paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        if self._guard_if_running("nhập danh sách khách hàng mới"):
+            return
+        self._import_customer_paths(raw_paths)
+
     def _on_import_file(self) -> None:
         if self._guard_if_running("nhập danh sách khách hàng mới"):
             return
-        path, _ = QFileDialog.getOpenFileName(
+        paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Chọn file Data Khách Hàng",
-            str(self.data_dir),
-            "Dữ liệu khách hàng (*.xlsx *.xlsm *.xls *.csv *.tsv *.txt);;Tất cả (*.*)",
+            "Chọn 1 hoặc kéo chuột quét chọn NHIỀU file Data Khách Hàng",
+            self._default_import_directory(),
+            "Dữ liệu khách hàng (*.xlsx *.xlsm *.xls *.csv *.tsv *.txt);;File Excel (*.xlsx *.xlsm *.xls);;CSV / TXT (*.csv *.tsv *.txt);;Tất cả (*.*)",
         )
-        if not path:
+        if not paths:
             return
+        self._import_customer_paths(paths)
+
+    def _ask_append_or_replace_mode(self, file_count: int) -> Optional[bool]:
+        """When customers are already loaded, let user choose Append (preserve checkpoint!) vs Replace vs Cancel."""
+        if not self.customers:
+            return False
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Gộp thêm hay thay thế danh sách?")
+        box.setText(
+            f"Bạn đang có sẵn {len(self.customers)} khách hàng trong danh sách.\n"
+            f"Bạn muốn xử lý {file_count} file vừa chọn như thế nào?"
+        )
+        btn_append = box.addButton("➕ Gộp thêm (giữ tiến độ cũ)", QMessageBox.ButtonRole.AcceptRole)
+        btn_replace = box.addButton("🔄 Thay thế danh sách mới", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Hủy", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_append)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_append:
+            return True
+        if clicked is btn_replace:
+            return False
+        return None
+
+    def _import_customer_paths(
+        self,
+        raw_paths: List[str] | List[Path],
+        append_mode: Optional[bool] = None,
+        synchronous: bool = False,
+    ) -> None:
+        expanded, skipped_locks = expand_input_data_paths(raw_paths)
+        if not expanded:
+            QMessageBox.warning(
+                self,
+                "Không có file hợp lệ",
+                "Không tìm thấy file Excel (.xlsx, .xls), CSV hoặc TXT hợp lệ nào trong các mục bạn chọn.\n"
+                + (f"(Đã bỏ qua {len(skipped_locks)} file tạm đang mở của Excel.)" if skipped_locks else ""),
+            )
+            return
+
+        # Remember last picked directory for convenience next time
         try:
-            records, dups = load_customer_file(path, default_salutation=self.settings.default_salutation)
-            if not records:
-                QMessageBox.warning(
-                    self,
-                    "File trống dữ liệu",
-                    f"Không tìm thấy dòng khách hàng nào trong file '{Path(path).name}'.\n"
-                    "Danh sách hiện tại của bạn vẫn được giữ nguyên.",
-                )
+            parent_dir = str(expanded[0].parent)
+            if parent_dir and parent_dir != self.settings.last_import_dir:
+                self.settings.last_import_dir = parent_dir
+                self.store.save_settings(self._collect_settings_from_ui())
+        except Exception:
+            pass
+
+        if append_mode is None:
+            append_mode = self._ask_append_or_replace_mode(len(expanded))
+            if append_mode is None:
                 return
-            fname = Path(path).name
-            self._set_customers(records, dups, source_name=fname, source_path=str(path), preserve_if_same=True)
-            valid_cnt = sum(1 for r in records if r.is_valid)
-            invalid_cnt = len(records) - valid_cnt
+
+        if synchronous or len(expanded) == 1:
+            try:
+                res = load_customer_files(
+                    expanded,
+                    default_salutation=self.settings.default_salutation,
+                    deduplicate=True,
+                )
+                if skipped_locks:
+                    res.skipped_lock_files.extend(skipped_locks)
+                self._apply_multi_file_import_result(res, append_mode=bool(append_mode))
+            except Exception as exc:
+                QMessageBox.critical(self, "Lỗi đọc file", str(exc))
+            return
+
+        # Async non-blocking multi-file import with live progress dialog for >= 2 files!
+        self._pending_import_append = bool(append_mode)
+        self._set_data_controls_enabled(False)
+        self.btn_start.setEnabled(False)
+        self.btn_scan_zalo_data.setEnabled(False)
+        dlg = QProgressDialog(
+            f"Đang đọc & chuẩn hóa dữ liệu Việt Nam (0/{len(expanded)} file)...",
+            "Hủy",
+            0,
+            len(expanded),
+            self,
+        )
+        dlg.setWindowTitle("Đang nhập nhiều file dữ liệu")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setMinimumWidth(420)
+        dlg.setValue(0)
+        self._import_progress_dlg = dlg
+
+        th = FileImportThread(expanded, default_salutation=self.settings.default_salutation)
+        self.import_thread = th
+        dlg.canceled.connect(th.cancel)
+        th.progress_signal.connect(self._on_import_progress)
+        th.finished_signal.connect(lambda result, err: self._on_import_finished(result, err, skipped_locks))
+        th.start()
+
+    def _on_import_progress(self, cur: int, total: int, fname: str) -> None:
+        if self._import_progress_dlg is not None:
+            self._import_progress_dlg.setMaximum(max(1, total))
+            self._import_progress_dlg.setValue(max(0, cur - 1))
+            self._import_progress_dlg.setLabelText(f"Đang đọc & chuẩn hóa file {cur}/{total}:\n{fname}")
+
+    def _on_import_finished(self, result: Optional[MultiFileLoadResult], err: str, extra_locks: List[str]) -> None:
+        if self._import_progress_dlg is not None:
+            try:
+                self._import_progress_dlg.close()
+            except Exception:
+                pass
+            self._import_progress_dlg = None
+        self.import_thread = None
+        self._set_data_controls_enabled(True)
+        self.btn_start.setEnabled(True)
+        self.btn_scan_zalo_data.setEnabled(True)
+        if err or result is None:
+            QMessageBox.critical(self, "Lỗi đọc file", err or "Không đọc được các file đã chọn.")
+            return
+        if extra_locks:
+            result.skipped_lock_files.extend(extra_locks)
+        self._apply_multi_file_import_result(result, append_mode=self._pending_import_append)
+
+    def _apply_multi_file_import_result(self, res: MultiFileLoadResult, append_mode: bool = False) -> None:
+        if not res.records:
+            err_lines = [f"- {fn}: {msg}" for fn, msg in res.failed_files[:8]]
+            empty_lines = [f"- {fn} (không có dữ liệu)" for fn in res.empty_files[:8]]
+            detail = "\n".join(err_lines + empty_lines)
+            QMessageBox.warning(
+                self,
+                "Không có dữ liệu khách hàng",
+                "Không đọc được dòng khách hàng nào từ các file đã chọn.\n"
+                "Danh sách hiện tại của bạn vẫn được giữ nguyên."
+                + (f"\n\nChi tiết:\n{detail}" if detail else ""),
+            )
+            return
+
+        new_valid = sum(1 for r in res.records if r.is_valid)
+        new_invalid = len(res.records) - new_valid
+        full_paths_tip = "\n".join(res.source_paths)
+
+        if append_mode and self.customers:
+            old_next = self.campaign_state.next_index if self.campaign_state else 0
+            old_statuses = dict(self.campaign_state.row_statuses) if self.campaign_state else {}
+            old_src = (self.campaign_state.source_name if self.campaign_state else "").strip()
+            old_path = (self.campaign_state.source_path if self.campaign_state else "").strip()
+
+            merged, added_cnt, cross_dups = merge_customer_lists(self.customers, res.records, deduplicate=True)
+            total_dups = self._dup_count + res.total_duplicates + cross_dups
+            combined_src = f"{old_src} + {res.source_label}" if old_src else res.source_label
+            if len(combined_src) > 64:
+                combined_src = combined_src[:61].rstrip(" +,") + "..."
+            combined_path = f"{old_path}\n{full_paths_tip}".strip() if old_path else full_paths_tip
+
+            self._set_customers(
+                merged,
+                total_dups,
+                source_name=combined_src,
+                source_path=combined_path,
+                preserve_if_same=False,
+            )
+            if self.campaign_state is not None and (old_next > 0 or old_statuses):
+                self.campaign_state.next_index = min(old_next, len(self.customers))
+                self.campaign_state.row_statuses = old_statuses
+                self.store.save_checkpoint(self.campaign_state)
+                self._populate_customer_table()
+                self._update_resume_banner()
+                if 0 < self.campaign_state.next_index < len(self.customers):
+                    idx = self.campaign_state.next_index
+                    self.tbl_customers.selectRow(idx)
+                    self.tbl_customers.scrollToItem(self.tbl_customers.item(idx, 0))
+
+            self._append_log(
+                f"➕ Đã gộp thêm {len(res.loaded_files)} file ({res.source_label}): "
+                f"+{added_cnt} khách mới (Hợp lệ file mới: {new_valid} | Sai SĐT: {new_invalid} | "
+                f"Trùng lọc bỏ: {res.total_duplicates + cross_dups}) -> Tổng danh sách: {len(self.customers)} khách."
+            )
+        else:
+            self._set_customers(
+                res.records,
+                res.total_duplicates,
+                source_name=res.source_label,
+                source_path=full_paths_tip,
+                preserve_if_same=True,
+            )
             resume_msg = ""
             if self.campaign_state and self.campaign_state.next_index > 0:
                 resume_msg = f" -> Khôi phục vị trí chạy tiếp tại dòng #{self.campaign_state.next_index + 1}!"
             self._append_log(
-                f"Đã nhập file '{fname}': {len(records)} khách "
-                f"(Hợp lệ: {valid_cnt} | SĐT sai/nước ngoài: {invalid_cnt} | Lọc trùng: {dups}).{resume_msg}"
+                f"📂 Đã nhập {len(res.loaded_files)} file ({res.source_label}): {len(res.records)} khách "
+                f"(Hợp lệ VN: {new_valid} | SĐT sai/nước ngoài: {new_invalid} | Lọc trùng: {res.total_duplicates}).{resume_msg}"
             )
-        except Exception as exc:
-            QMessageBox.critical(self, "Lỗi đọc file", str(exc))
+
+        # Report per-file breakdown when multiple files were loaded
+        if len(res.loaded_files) > 1:
+            parts = [f"{fn} ({v}/{t} hợp lệ)" for fn, t, v in res.loaded_files[:12]]
+            more = f" ... (+{len(res.loaded_files) - 12} file khác)" if len(res.loaded_files) > 12 else ""
+            self._append_log("  -> Chi tiết từng file: " + ", ".join(parts) + more)
+
+        if res.failed_files or res.empty_files:
+            notes = [f"❌ {fn}: {msg}" for fn, msg in res.failed_files] + [f"⚠️ {fn}: không có dữ liệu" for fn in res.empty_files]
+            self._append_log("  -> Lưu ý file chưa nạp được: " + " | ".join(notes[:6]))
+            QMessageBox.warning(
+                self,
+                "Một số file chưa đọc được",
+                f"Đã nạp thành công {len(res.loaded_files)} file ({len(res.records)} khách).\n"
+                "Các file sau bị lỗi hoặc trống dữ liệu (đã tự bỏ qua):\n\n"
+                + "\n".join(notes[:12]),
+            )
 
     def _on_paste_data(self) -> None:
         if self._guard_if_running("dán danh sách khách hàng mới"):
@@ -1823,7 +2202,7 @@ class MainWindow(QMainWindow):
                 self,
                 "Bản sạch chưa có Data mẫu",
                 "Đây là bản sạch không kèm danh sách khách hàng.\n"
-                "Hãy bấm '📂 Nhập Excel / CSV / TXT' hoặc '📋 Dán nhanh Data' để nạp danh sách khách hàng của bạn.",
+                "Hãy bấm '📂 Nhập nhiều Excel / CSV' hoặc '📋 Dán nhanh Data' để nạp danh sách khách hàng của bạn.",
             )
             return
         try:
@@ -1854,17 +2233,24 @@ class MainWindow(QMainWindow):
             self._append_log("Danh sách hiện không có SĐT sai chuẩn nào (giữ nguyên vị trí chạy).")
             return
         old_next = self.campaign_state.next_index if self.campaign_state else 0
+        old_statuses = dict(self.campaign_state.row_statuses) if self.campaign_state else {}
         src_name = self.campaign_state.source_name if self.campaign_state else ""
         src_path = self.campaign_state.source_path if self.campaign_state else ""
         new_next = sum(1 for orig_i, _ in valid_pairs if orig_i < old_next)
+        new_statuses = {
+            str(new_i): old_statuses[str(orig_i)]
+            for new_i, (orig_i, _) in enumerate(valid_pairs)
+            if str(orig_i) in old_statuses
+        }
         valid = [c for _, c in valid_pairs]
         self._set_customers(valid, self._dup_count, source_name=src_name, source_path=src_path, preserve_if_same=False)
-        if self.campaign_state is not None and 0 < new_next <= len(self.customers):
-            self.campaign_state.next_index = new_next
+        if self.campaign_state is not None and (0 < new_next <= len(self.customers) or new_statuses):
+            self.campaign_state.next_index = min(new_next, len(self.customers))
+            self.campaign_state.row_statuses = new_statuses
             self.store.save_checkpoint(self.campaign_state)
             self._populate_customer_table()
             self._update_resume_banner()
-            if new_next < len(self.customers):
+            if 0 < new_next < len(self.customers):
                 self.tbl_customers.selectRow(new_next)
                 self.tbl_customers.scrollToItem(self.tbl_customers.item(new_next, 0))
         self._append_log(f"Đã xóa {removed} dòng sai SĐT (giữ nguyên tiến độ chạy).")
@@ -1918,6 +2304,7 @@ class MainWindow(QMainWindow):
 
     def _update_image_folder_info(self) -> None:
         folder = self.txt_image_folder.text().strip()
+        self.txt_image_folder.setToolTip(folder)
         if not folder:
             self.lbl_image_info.setText("📷 Chưa chọn thư mục ảnh (tùy chọn, tối đa 6 ảnh/khách).")
             self.lbl_image_info.setStyleSheet("color:#667085; font-size:11px; background:transparent;")
@@ -2064,6 +2451,7 @@ class MainWindow(QMainWindow):
             base_dir=self.base_dir,
             settings=self.settings,
             store=self.store,
+            is_owner=self._is_owner_master,
             parent=self,
         )
         dlg.exec()
@@ -2707,6 +3095,137 @@ class MainWindow(QMainWindow):
             self._append_log(f"Đã xuất danh bạ vCard ({len(ok_rows)} liên hệ): {out}")
             QMessageBox.information(self, "Xuất thành công", f"Đã lưu {len(ok_rows)} liên hệ vào danh bạ:\n{out}")
 
+    # ------------------------------------------------------------------
+    # Owner Account Monitoring Window & Friend Live Session Guard
+    # ------------------------------------------------------------------
+    def _effective_auth_repo(self) -> str:
+        eff_repo, _ = resolve_effective_repo_and_branch(
+            self.base_dir,
+            settings_repo=self.settings.update_github_repo,
+            settings_branch=self.settings.update_github_branch,
+        )
+        return eff_repo or DEFAULT_GITHUB_REPO
+
+    def _update_owner_monitor_badge(self, count: int) -> None:
+        if self.btn_account_monitor is not None:
+            suffix = f" ({count})" if count > 0 else ""
+            self.btn_account_monitor.setText(f"🛡 Quản lý TK{suffix}")
+
+    def _setup_auth_background_timers(self) -> None:
+        is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        if is_offscreen:
+            return
+        if self._is_owner_master:
+            self._owner_sync_timer = QTimer(self)
+            self._owner_sync_timer.setInterval(180_000)  # 3 minutes
+            self._owner_sync_timer.timeout.connect(self._run_owner_silent_sync)
+            self._owner_sync_timer.start()
+            QTimer.singleShot(2500, self._run_owner_silent_sync)
+        elif self.auth_session is not None:
+            self._auth_guard_timer = QTimer(self)
+            self._auth_guard_timer.setInterval(180_000)  # 3 minutes (HTTP 304 ETag = 0 rate limit!)
+            self._auth_guard_timer.timeout.connect(self._run_friend_session_guard)
+            self._auth_guard_timer.start()
+
+    def _run_owner_silent_sync(self) -> None:
+        if not self._is_owner_master:
+            return
+        if self._owner_sync_thread is not None and self._owner_sync_thread.isRunning():
+            return
+        th = _OwnerSilentSyncThread(
+            base_dir=self.base_dir,
+            repo=self._effective_auth_repo(),
+            token=(self.settings.update_github_token or "").strip(),
+        )
+        th.synced_signal.connect(self._update_owner_monitor_badge)
+        self._owner_sync_thread = th
+        th.start()
+
+    def _on_open_account_monitor(self) -> None:
+        if not self._is_owner_master:
+            return
+        self._collect_settings_from_ui()
+        dlg = AccountAdminDialog(base_dir=self.base_dir, settings=self.settings, auto_sync=True, parent=self)
+        dlg.devices_count_changed.connect(self._update_owner_monitor_badge)
+        dlg.exec()
+
+    def _run_friend_session_guard(self) -> None:
+        if self._is_owner_master or self.auth_session is None or self._auth_relogin_open:
+            return
+        if self._auth_guard_thread is not None and self._auth_guard_thread.isRunning():
+            return
+        th = _AuthSessionGuardThread(
+            base_dir=self.base_dir,
+            repo=self._effective_auth_repo(),
+            session=self.auth_session,
+            app_version=self.app_version,
+            token=(self.settings.update_github_token or "").strip(),
+            etag=self._remote_auth_etag,
+        )
+        th.checked_signal.connect(self._on_friend_session_checked)
+        self._auth_guard_thread = th
+        th.start()
+
+    def _on_friend_session_checked(self, res: SessionCheckResult) -> None:
+        if res.etag:
+            self._remote_auth_etag = res.etag
+        if res.remote_config is not None:
+            self._remote_auth_config = res.remote_config
+        if res.valid:
+            # Periodic 30-minute heartbeat so Owner sees live active status
+            now_mono = time.monotonic()
+            if (now_mono - self._last_heartbeat_ts) >= 1800 and self.auth_session is not None:
+                self._last_heartbeat_ts = now_mono
+                send_device_checkin_async(
+                    self._effective_auth_repo(),
+                    self._remote_auth_config,
+                    self.auth_session.username,
+                    app_version=self.app_version,
+                    event="heartbeat",
+                )
+            return
+        if res.status == "network_error":
+            # Transient Wi-Fi blip while running — keep working and check again next tick
+            return
+        if res.status in ("password_changed", "blocked", "no_session"):
+            self._force_friend_relogin(res.message)
+
+    def _force_friend_relogin(self, reason_msg: str) -> None:
+        if self._is_owner_master or self._auth_relogin_open:
+            return
+        self._auth_relogin_open = True
+        try:
+            # Safely halt any active automation while preserving checkpoint!
+            if self.worker and self.worker.isRunning():
+                self.worker.stop()
+                self.worker.wait(2500)
+            if self.exist_scan_thread and self.exist_scan_thread.isRunning():
+                self.exist_scan_thread.stop()
+                self.exist_scan_thread.wait(2500)
+
+            prefill = self.auth_session.username if self.auth_session else ""
+            dlg = LoginDialog(
+                base_dir=self.base_dir,
+                github_repo=self._effective_auth_repo(),
+                token=(self.settings.update_github_token or "").strip(),
+                notice_message=reason_msg or "Mật khẩu đăng nhập vừa được thay đổi. Vui lòng đăng nhập lại!",
+                prefill_username=prefill,
+                parent=self,
+            )
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.authenticated_session is not None:
+                self.auth_session = dlg.authenticated_session
+                if dlg.remote_config is not None:
+                    self._remote_auth_config = dlg.remote_config
+                if dlg.remote_etag:
+                    self._remote_auth_etag = dlg.remote_etag
+                self._append_log("🔓 Đã xác thực lại bằng mật khẩu mới thành công.")
+                return
+
+            # Cancelled / failed re-auth -> exit immediately
+            QApplication.quit()
+        finally:
+            self._auth_relogin_open = False
+
     def _append_log(self, msg: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
         self.txt_log.appendPlainText(f"[{stamp}] {msg}")
@@ -2727,7 +3246,18 @@ class MainWindow(QMainWindow):
             if running_scan:
                 self.exist_scan_thread.stop()
                 self.exist_scan_thread.wait(2500)
+        if self._auth_guard_timer is not None:
+            self._auth_guard_timer.stop()
+        if self._owner_sync_timer is not None:
+            self._owner_sync_timer.stop()
+        if self._auth_guard_thread and self._auth_guard_thread.isRunning():
+            self._auth_guard_thread.wait(1500)
+        if self._owner_sync_thread and self._owner_sync_thread.isRunning():
+            self._owner_sync_thread.wait(1500)
         if self.scan_thread and self.scan_thread.isRunning():
             self.scan_thread.wait(2500)
+        if self.import_thread and self.import_thread.isRunning():
+            self.import_thread.cancel()
+            self.import_thread.wait(2500)
         self.store.save_settings(self._collect_settings_from_ui())
         super().closeEvent(event)
